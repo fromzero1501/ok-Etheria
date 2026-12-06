@@ -204,6 +204,10 @@ class AbyssPage(EtheriaPage):
         self._add_editor(box, CONF_EXCLUDES, '特殊排除', '一行一条「boss名=相性」，表格右键可直接加')
         self.column.addWidget(board)
 
+        # 战绩表也放进一张卡：和上面的设定卡同款，页面上就是两张卡
+        records = Card(self, margins=(22, 18, 22, 20), spacing=12)
+        rbox = records.layout_box()
+
         table_head = QHBoxLayout()
         table_head.setContentsMargins(0, 0, 0, 0)
         table_head.setSpacing(10)
@@ -214,7 +218,7 @@ class AbyssPage(EtheriaPage):
         reload_button = Button('刷新', icon='refresh', variant='subtle', parent=self)
         reload_button.clicked.connect(self._force_reload)
         table_head.addWidget(reload_button)
-        self.column.addLayout(table_head)
+        rbox.addLayout(table_head)
 
         self.table = Table(0, len(COLUMNS))
         self.table.setHorizontalHeaderLabels(list(COLUMNS))
@@ -231,11 +235,12 @@ class AbyssPage(EtheriaPage):
         header.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
         header.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
         header.setSectionResizeMode(SCORE_COLUMN, QHeaderView.ResizeMode.ResizeToContents)
-        self.column.addWidget(self.table)
+        rbox.addWidget(self.table)
 
         self._empty = Label('还没有战绩记录。任务打一场就会在这里出现一行。', 'caption',
                             word_wrap=True)
-        self.column.addWidget(self._empty)
+        rbox.addWidget(self._empty)
+        self.column.addWidget(records)
         self.column.addStretch(1)
 
         self._sync_editors()
