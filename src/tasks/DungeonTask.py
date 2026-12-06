@@ -134,9 +134,9 @@ BOSS_GONE_RE = re.compile(r'首领已失效|已被击杀|BOSS\s*不存在|异象
                          r'|异象\s*已?\s*不存在|异象[^，。\n]{0,4}不存在|首领[^，。\n]{0,4}不存在')
 
 # 点「挑战」后等编队页：总等待与「先给 4 秒再判是否还停在协战页」的宽限
-LINEUP_WAIT = 9.0   # 2026-12-06 16:56：boss 没了还等满 22 秒，用户看到「连点 3 次才换」
 LINEUP_GRACE = 2.5  # 点完「挑战」到编队页出现通常 1~2 秒，2.5 秒还没动静就复读确认
-LINEUP_MARKERS = ('快速战斗', '可上阵人数', '选择编队', '助战上阵')
+LINEUP_MARKERS = ('可上阵人数', '助战上阵', '快捷战斗', '快速战斗', '选择编队', '波次', '今日特化')
+LINEUP_BACK_POINT = (0.069, 0.052)       # 编队页左上返回箭头（别用结算页的空白落点，会点到角色卡）
 PRESET_ICON_X = 0.943
 PRESET_ICON_Y = 0.733
 PRESET_DRAG_X = 0.19
@@ -1480,45 +1480,52 @@ class DungeonTask(EtheriaOneTimeTask, BaseEtheriaTask):
             self.click(box, after_sleep=1.2, name=f'页签 {tab}')
 
     def open_lineup(self):
-        """点「挑战」进编队。boss 被打死时游戏会弹一句「首领已失效或被击杀，此次挑战资源已返还」
-        并退回协战页——这句提示一闪而过，不能只靠它，主判据是「一直没进编队、还停在协战页」。
+        """点「挑战」进编队，一直等到真的看见编队页（不看总时长，也不乱点）。
 
-        注意：点完「挑战」到编队页出现之间有一段加载，期间画面仍停在协战页，
-        所以不能 4 秒没进就判 boss 消失（实测就是这么被误判终止的），要留足宽限并补点一次。
+        两次实测踩到的坑：
+        1) 点完「挑战」到编队页出现有一段加载，慢的时候要 9–10 秒（18:16 那次等了 9 秒还没出来，
+           刚好撞上旧的 9 秒上限，于是把「正在加载」误判成「没进去」）；
+        2) 页面尺寸/版本不同，标题「选择编队」常常读不到，判据要靠「可上阵人数 / 助战上阵 / 波次」这些页内文字。
+        所以这里：出现即走；读不到任何页面特征（加载中、黑屏）就静静等，每 5 秒打一条日志；
+        只有「明确还在协战页」才补点或判 boss 已消失；退出只有两件事——进了编队，或用户停止。
         """
         if self.has_text(BOSS_GONE_RE):
             raise CannotFindException('boss 已经不在了（点挑战前就看到「异象BOSS不存在」）')
         start = time.time()
         retried = 0
         stale = 0
+        waited = 0.0
         self.click_text(exact('挑战'), area=RIGHT_BOTTOM, time_out=10, after_sleep=0.8, name='挑战')
-        while time.time() - start < LINEUP_WAIT:
+        while True:
+            if self.stop_requested():
+                raise TaskDisabledException()
             names = self.screen_texts()      # 一次读屏判「进了编队 / boss 没了 / 还在协战页」
             if any(t in name for t in LINEUP_MARKERS for name in names):
+                elapsed = time.time() - start
+                if elapsed > 2.5:
+                    self.log_info(f'编队页等了 {elapsed:.1f} 秒才出来（加载慢），接着配预设')
                 return
             if any(BOSS_GONE_RE.search(name) for name in names):
                 raise CannotFindException('boss 已经不在了（屏幕提示「首领已失效」或「异象BOSS不存在」）')
             elapsed = time.time() - start
-            if elapsed > LINEUP_GRACE and retried < 2 and \
-                    any(t in name for t in ('追查异象', '世界发现') for name in names):
+            on_coop = any(t in name for t in ('追查异象', '世界发现') for name in names)
+            if on_coop and elapsed > LINEUP_GRACE and retried < 2:
                 retried += 1
                 self.click_text(exact('挑战'), area=RIGHT_BOTTOM, time_out=5,
                                 after_sleep=1.0, name=f'补点挑战({retried})')
                 continue
-            if elapsed > LINEUP_GRACE and retried >= 2:
-                # 复读确认：真的还在协战页就别等满 LINEUP_WAIT（boss 被击杀退回列表时，
-                # 这里原本要干等到 22 秒，用户看到的就是「卡很久」）。
+            if on_coop and elapsed > LINEUP_GRACE and retried >= 2:
+                # 复读确认：真的还在协战页就别干等（boss 被击杀退回列表时，用户看到的就是「卡很久」）。
                 if self.back_on_coop_page():
                     stale += 1
                     if stale >= 2:
                         raise CannotFindException('两次复读都还停在协战页，boss 已消失')
                 else:
                     stale = 0
-            self.sleep(0.4)
-        if self.has_any(('追查异象', '世界发现')):
-            raise CannotFindException('点「挑战」后仍停在协战页，boss 已消失')
-        self.dump_texts('点挑战后没进编队，当前屏幕文本')
-        raise CannotFindException('没有进入选择编队页')
+            if elapsed - waited >= 5.0:
+                waited = elapsed
+                self.log_info(f'编队页还没出来（已 {elapsed:.0f} 秒），画面判不出在哪，继续等（不乱点）')
+            self.sleep(0.35)
 
     def open_preset_panel(self):
         """编队页右侧那个只有图标的「预设」按钮，点开才出现预设列表。"""
@@ -1793,14 +1800,18 @@ class DungeonTask(EtheriaOneTimeTask, BaseEtheriaTask):
         return any(t in name for t in RESULT_MARKERS for name in names)
 
     def back_to_coop_page(self):
-        """结算页 → 点一次空白、等 1 秒，一直重复到真的回到协战页。
+        """回到协战页。结算页连点点到回去；**在编队页就只点左上返回**，绝不在画面上乱点。
 
-        用户 2026-12-06 17:07 定口径：「结算页是点一次等 1 秒，一直到返回协战页。没有 12 秒的事。」
-        所以这里不设总超时：没回到协战页就一直点下去，只有用户停止（stop_requested）才退出。
-        每轮先读一屏判状态，没回就点一次——有「点击空白处返回」那一行就点它，否则三个落点轮换——
-        然后等 1 秒再判。结算页比较卡，点一次常常没反应。
+        用户 2026-12-06 17:07 定口径：结算页点一次等 1 秒，一直点到返回协战页，不设总超时。
+        2026-12-06 18:19 补：之前不看页面就按结算页的空白落点连点，
+        结果人还在编队页时把 (0.82,0.78)、(0.50,0.93) 这些点全打在底部角色卡上（用户看到「一直来回点下面的人物」）。
+        所以现在先判页面：
+        - 编队页（可上阵人数 / 助战上阵 / 波次…）→ 只点左上返回箭头；
+        - 结算页（点击空白处返回 / 获得战绩 / 异常排除…）→ 点那行字或三个空白落点；
+        - 什么都判不出来 → 等一下再看，一下都不点。
         """
         tries = 0
+        quiet = 0
         while True:
             if self.stop_requested():
                 raise TaskDisabledException()
@@ -1810,12 +1821,27 @@ class DungeonTask(EtheriaOneTimeTask, BaseEtheriaTask):
                 if tries:
                     self.log_info(f'结算页点了 {tries} 下，回到协战页')
                 return
+            if any(t in n for t in LINEUP_MARKERS for n in names):
+                self.click_rel(LINEUP_BACK_POINT[0], LINEUP_BACK_POINT[1], after_sleep=0.8,
+                               name=f'离开编队页({tries + 1}，点左上返回)')
+                tries += 1
+                self.sleep(1.0)
+                continue
             box = self.find_text(contains('点击空白处返回'))
-            tries += 1
+            on_result = any(m in n for m in RESULT_MARKERS for n in names)
             if box is not None:
+                tries += 1
                 self.click(box, after_sleep=0.0, name=f'点「点击空白处返回」({tries})')
-            else:
+            elif on_result:
+                tries += 1
                 point = RESULT_BLANK_POINTS[(tries - 1) % len(RESULT_BLANK_POINTS)]
                 self.click_rel(point[0], point[1], after_sleep=0.0,
                                name=f'点空白返回({tries}，{point[0]:.2f},{point[1]:.2f})')
+            else:
+                quiet += 1
+                if quiet % 5 == 1:
+                    self.log_info('判不出当前页面（既不是编队也不是结算），先等一下，一下都不点')
+                self.sleep(0.8)
+                continue
             self.sleep(1.0)
+
