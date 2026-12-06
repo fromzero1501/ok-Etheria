@@ -146,7 +146,8 @@ PRESET_DRAG_DURATION = 0.8
 PRESET_MAX_PAGES = 6
 PRESET_USE_MAX_DY = 0.30  # 旧的上限，仅留作参考；现在按「下一张卡的上沿」定边界
 PRESET_SCROLL_SETTLE = 0.30  # 预设栏拖完等一下动画（原来 0.6）
-PRESET_CONFIRM_WAIT = 2.0  # 点「使用」后等确认框的极限（原来死等 4 秒）
+PRESET_CONFIRM_WAIT = 4.0  # 点「使用」后等确认框的极限；2026-12-07 01:14 实测弹窗晚了 2.5 秒才出来，
+                           # 原来 2.0 秒就收手，判成「没弹窗」→ 点「战斗」被弹窗挡住（S37）
 PRESET_READY_WAIT = 6.0    # 点完预设图标等面板真的出来（实测要 1.5~2 秒，原来 0.45 秒就去找卡）
 PRESET_READY_POLL = 0.15
 PRESET_POPUP_AREA = (0.28, 0.44, 0.72, 0.55)   # 配装冲突弹窗的问题那一行（真帧实测）
@@ -1580,14 +1581,19 @@ class DungeonTask(EtheriaOneTimeTask, BaseEtheriaTask):
     def preset_popup_open(self):
         """中央那句「该预设中的配装已被其他角色装备，是否继续使用」在不在。
 
-        只读中间一小条（真帧：问题行 x 0.312–0.680 / y 0.471–0.501），
-        整屏 OCR 约 0.6 秒，这一条约 0.12 秒。
+        只读中间一小条（真帧：问题行 x 0.312–0.680 / y 0.471–0.501），整屏 OCR 约 0.6 秒，这一条约 0.12 秒。
+
+        必须先 next_frame()：框架 TaskExecutor.frame 只在 `_frame is None` 时才重拍，
+        点完一下之后同一个循环里反复读的都是**点完那一瞬**的旧帧。2026-12-07 01:14 就栽在这里——
+        弹窗 0.25 秒后才出现，我们拿着旧帧读了 2 秒得出「没弹窗」，点「战斗」被弹窗挡住（S37）。
         """
+        self.next_frame()
         return bool(self.ocr(box=self.box_of_screen(*PRESET_POPUP_AREA),
                              match=contains('是否继续使用')))
 
     def preset_panel_open(self):
-        """左侧预设栏还在不在（读它自己的「使用」按钮，同样只读左栏）。"""
+        """左侧预设栏还在不在（读它自己的「使用」按钮，同样只读左栏，同样先重拍一帧）。"""
+        self.next_frame()
         return bool(self.ocr(box=self.box_of_screen(*PRESET_AREA), match=exact('使用')))
 
     def preset_boxes(self):
@@ -1841,6 +1847,11 @@ class DungeonTask(EtheriaOneTimeTask, BaseEtheriaTask):
             raise CannotFindException('点了「使用」但配装冲突弹窗没关掉，阵容没套上')
         self.save_preset_team(chars, self.current_preset)
     def start_battle(self):
+        # 动手前先处理掉可能还压着的配装冲突弹窗，否则这一下点在弹窗上（2026-12-07 01:14）。
+        if self.preset_popup_open():
+            self.log_info('点「战斗」之前发现配装冲突弹窗还开着，先点掉它')
+            self.click_popup_confirm('配装冲突确认(点战斗前)')
+            self.wait_preset_popup_gone()
         self.click_rel(0.866, 0.872, after_sleep=START_BATTLE_SETTLE, name='战斗')
         if not self.wait_battle_start(('波次', '获得战绩'), time_out=15):
             raise CannotFindException('点「战斗」后既没进战斗也没进结算')
