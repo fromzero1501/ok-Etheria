@@ -79,7 +79,7 @@ LIST_DRAG_Y_TOP = 0.66
 LIST_DRAG_DURATION = 0.6
 WHEEL_ONE_ROW = 5           # 一行 boss 卡 = 5 格（实测：相邻两次点击之间正好 5 格）
 WHEEL_ONE_SCREEN = 40       # 一屏约 41 格（794px 高 / 19.5px 一格）
-BOSS_POINT = (0.1747, 0.6902)   # 选 boss 的唯一落点（实测 11 次点击都在这里）
+BOSS_POINT = (0.160, 0.674)   # 世界发现第 1 行的中心（自身发现那行在 y≈0.22–0.32，不点它）
 BOSS_SWEEP_CLICKS = 5       # 单程点几个 boss，然后反向
 BOSS_POINT_TAPS = 3         # 同一个落点最多点几次（刚进页面/战斗回来，头一两下会被吞）
 WHEEL_SETTLE = 0.12        # 滚完等画面稳定（原 0.35，和点击挤在一起显拖沓）
@@ -163,6 +163,9 @@ STAMINA_PER_BATTLE = 30
 # 左上角「今日协战 N」：这是今天已经协战过的次数，也是本任务的收工判据
 COOP_AREA = (0.16, 0.12, 0.32, 0.20)
 COOP_RE = re.compile(r'今日协战\s*(\d+)')
+# 只框数字、把右边的 ⓘ 挡在外面：整带 1x 读「23 ⊕」时偶尔会粘成 123（图标被读成 1），
+# 2026-12-06 18:29 就是这么把 23 读成 123 → 123 ≥ 30 → 一次没打就收工。
+COOP_NUMBER_AREA = (0.222, 0.130, 0.300, 0.196)
 
 # 买体力（清空异常值）：点右上角「−」→ 弹「异常值清理 / 请选择使用道具」→ 点「确定」
 # 2026-12-06 03:05 实测：窗口从 1487x836 缩到 1414x794 后，白色减号按钮的 bbox 是
@@ -549,9 +552,28 @@ class DungeonTask(EtheriaOneTimeTask, BaseEtheriaTask):
     # ---------------- 体力 ----------------
 
     def read_coop_count(self):
-        """读左上角「今日协战 N」；读不到返回 None。"""
+        """读左上角「今日协战 N」；读不到返回 None。
+
+        两次读数：整带（带标签）一次、右边纯数字带一次；两次不一致就取小的 ——
+        宁可继续打，也不能把 23 误读成 123 而「达标收工」。
+        """
         boxes = self.ocr(box=self.box_of_screen(*COOP_AREA)) or []
-        return self.parse_coop(boxes)
+        wide = self.parse_coop(boxes)
+        narrow = self.parse_coop_digits()
+        if narrow is not None and narrow != wide:
+            if wide is not None:
+                self.log_info(f'协战次数两次读数不一致：整带 {wide}，纯数字带 {narrow}，取小的 {min(wide, narrow)}')
+            return narrow if wide is None else min(wide, narrow)
+        return wide if wide is not None else narrow
+
+    def parse_coop_digits(self):
+        """只读右边那段纯数字（把 ⓘ 图标挡在框外）。"""
+        boxes = self.ocr(box=self.box_of_screen(*COOP_NUMBER_AREA)) or []
+        for box in boxes:
+            found = re.search(r'\d+', (box.name or '').strip())
+            if found:
+                return int(found.group(0))
+        return None
 
     def parse_coop(self, boxes):
         """从左下角这批 OCR 框里取协战次数。
@@ -852,6 +874,8 @@ class DungeonTask(EtheriaOneTimeTask, BaseEtheriaTask):
         """
         min_remain = int(self.config.get(CONF_MIN_REMAIN, MIN_REMAIN_DEFAULT) or 0)
         self.wait_list_ready()
+        if self.has_text(contains('集结'), (0.06, 0.20, 0.30, 0.34)):
+            self.log_info('左侧有「自身发现」（集结），跳过它，只点世界发现的 boss')
         # 用户口径（2026-12-06 14:09）：进页面先点一次再滚，不要先进来就滚回顶部 ——
         # 回顶部那段既白滚十几下，又让人看着「一个 boss 都没点」。
         direction = 1

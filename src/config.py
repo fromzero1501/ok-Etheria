@@ -68,6 +68,7 @@ config = {
         ['src.tasks.EncounterTask', 'EncounterTask'],
         ['src.tasks.ChakuTask', 'ChakuTask'],
         ['src.tasks.PassTask', 'PassTask'],
+        ['src.tasks.ActivityMainTask', 'ActivityMainTask'],
         ['src.tasks.JourneyTask', 'JourneyTask'],
         ['src.tasks.SampleTask', 'SampleTask'],
         ['src.tasks.ScrollProbeTask', 'ScrollProbeTask'],
