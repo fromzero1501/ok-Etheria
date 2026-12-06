@@ -18,6 +18,7 @@ from pathlib import Path
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
     QAbstractItemView,
+    QComboBox,
     QHBoxLayout,
     QHeaderView,
     QMenu,
@@ -47,6 +48,17 @@ MAX_ROWS = 200
 COLUMNS = ('完成时间', 'Boss', '配队', '得分')
 SCORE_COLUMN = 3
 REFRESH_MS = 3000
+EMPTY_TEXT = '还没有战绩记录。任务打一场就会在这里出现一行。'
+
+# 得分档位：每 5000 一档，20000 及以上单独一档（高在前）
+SCORE_BUCKETS = (
+    (20000, None, '20000 及以上'),
+    (15000, 19999, '15000–19999'),
+    (10000, 14999, '10000–14999'),
+    (5000, 9999, '5000–9999'),
+    (0, 4999, '5000 以下'),
+)
+ALL_ITEMS = '全部'
 
 
 # --- 纯逻辑（离屏探针直接调这些） ---------------------------------------------------
@@ -124,6 +136,66 @@ def _cell(value) -> str:
     return str(value)
 
 
+def score_of(record):
+    """记录里的得分转成整数；没有、空串或不是数字时返回 None。"""
+    value = (record or {}).get('score') if isinstance(record, dict) else None
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not text:
+        return None
+    try:
+        return int(float(text))
+    except (TypeError, ValueError):
+        return None
+
+
+def score_bucket(score):
+    """得分落在第几档（索引）；读不到返回 None，负数也不归任何档。"""
+    if score is None:
+        return None
+    for index, (low, high, _label) in enumerate(SCORE_BUCKETS):
+        if score < low:
+            continue
+        if high is None or score <= high:
+            return index
+    return None
+
+
+def _choices(records, key: str) -> list:
+    """某个字段出现过的取值，出现次数多的在前，同次数按名字。"""
+    counts = {}
+    for record in records or []:
+        name = str((record or {}).get(key) or '').strip()
+        if name:
+            counts[name] = counts.get(name, 0) + 1
+    return [name for name, _ in sorted(counts.items(), key=lambda item: (-item[1], item[0]))]
+
+
+def boss_choices(records) -> list:
+    return _choices(records, 'boss')
+
+
+def preset_choices(records) -> list:
+    return _choices(records, 'preset')
+
+
+def filter_records(records, boss: str = '', preset: str = '', bucket=None) -> list:
+    """三个条件是「且」；boss/preset 为空、bucket 为 None 都表示这一项不筛。"""
+    boss = str(boss or '').strip()
+    preset = str(preset or '').strip()
+    kept = []
+    for record in records or []:
+        if boss and str((record or {}).get('boss') or '').strip() != boss:
+            continue
+        if preset and str((record or {}).get('preset') or '').strip() != preset:
+            continue
+        if bucket is not None and score_bucket(score_of(record)) != bucket:
+            continue
+        kept.append(record)
+    return kept
+
+
 # --- 多行参数框 ---------------------------------------------------------------------
 
 
@@ -174,8 +246,12 @@ class AbyssPage(EtheriaPage):
         super().__init__('超异象狂潮', '一场一行：哪个 boss、哪套配队、拿了多少战绩。',
                          parent, object_name='abyss_page')
         self._records = []
+        self._rows = []
         self._signature = None
         self._editors = {}
+        self._boss_filter = None
+        self._preset_filter = None
+        self._score_filter = None
         self._empty = None
         self._count_label = None
         self.table = None
@@ -220,6 +296,15 @@ class AbyssPage(EtheriaPage):
         table_head.addWidget(reload_button)
         rbox.addLayout(table_head)
 
+        filter_row = QHBoxLayout()
+        filter_row.setContentsMargins(0, 0, 0, 0)
+        filter_row.setSpacing(8)
+        self._boss_filter = self._add_filter(filter_row, 'Boss')
+        self._preset_filter = self._add_filter(filter_row, '配队')
+        self._score_filter = self._add_filter(filter_row, '得分')
+        filter_row.addStretch(1)
+        rbox.addLayout(filter_row)
+
         self.table = Table(0, len(COLUMNS))
         self.table.setHorizontalHeaderLabels(list(COLUMNS))
         self.table.verticalHeader().setVisible(False)
@@ -237,8 +322,7 @@ class AbyssPage(EtheriaPage):
         header.setSectionResizeMode(SCORE_COLUMN, QHeaderView.ResizeMode.ResizeToContents)
         rbox.addWidget(self.table)
 
-        self._empty = Label('还没有战绩记录。任务打一场就会在这里出现一行。', 'caption',
-                            word_wrap=True)
+        self._empty = Label(EMPTY_TEXT, 'caption', word_wrap=True)
         rbox.addWidget(self._empty)
         self.column.addWidget(records)
         self.column.addStretch(1)
@@ -264,6 +348,58 @@ class AbyssPage(EtheriaPage):
         layout.addWidget(editor)
         self._editors[key] = editor
         box.addWidget(block)
+
+    def _add_filter(self, row, caption: str):
+        row.addWidget(Label(caption, 'body'))
+        combo = QComboBox(self)
+        combo.setMinimumWidth(150)
+        combo.addItem(ALL_ITEMS, None)
+        combo.currentIndexChanged.connect(self._on_filter_changed)
+        row.addWidget(combo)
+        return combo
+
+    # --- 筛选 ---------------------------------------------------------------
+
+    def _on_filter_changed(self, _index: int = 0) -> None:
+        self._fill()
+
+    def _fill_combo(self, combo, items) -> None:
+        """重填下拉：首项固定「全部」，同名项保住已选，不触发重绘。"""
+        if combo is None:
+            return
+        keep = combo.currentText()
+        combo.blockSignals(True)
+        combo.clear()
+        combo.addItem(ALL_ITEMS, None)
+        for label, data in items:
+            combo.addItem(str(label), data)
+        index = combo.findText(keep)
+        combo.setCurrentIndex(index if index >= 0 else 0)
+        combo.blockSignals(False)
+
+    def _populate_filters(self) -> None:
+        """按当前记录重填三个下拉（记录变了才可能出现新的 boss / 配队）。"""
+        if self._boss_filter is None:
+            return
+        self._fill_combo(self._boss_filter,
+                         [(name, name) for name in boss_choices(self._records)])
+        self._fill_combo(self._preset_filter,
+                         [(name, name) for name in preset_choices(self._records)])
+        self._fill_combo(
+            self._score_filter,
+            [(label, index) for index, (_low, _high, label) in enumerate(SCORE_BUCKETS)])
+
+    @staticmethod
+    def _value_of(combo) -> str:
+        if combo is None:
+            return ''
+        data = combo.currentData()
+        return '' if data is None else str(data)
+
+    def _bucket(self):
+        if self._score_filter is None:
+            return None
+        return self._score_filter.currentData()
 
     # --- 配置同步 -------------------------------------------------------------
 
@@ -345,12 +481,15 @@ class AbyssPage(EtheriaPage):
             return
         self._signature = signature
         self._records = load_records(HISTORY_FILE)
+        self._populate_filters()
         self._fill()
 
     def _fill(self) -> None:
         if self.table is None:
             return
-        records = self._records
+        records = filter_records(self._records, self._value_of(self._boss_filter),
+                                 self._value_of(self._preset_filter), self._bucket())
+        self._rows = records
         self.table.setRowCount(len(records))
         for row, record in enumerate(records):
             values = (
@@ -367,14 +506,23 @@ class AbyssPage(EtheriaPage):
                 self.table.setItem(row, column, item)
         if self._empty is not None:
             self._empty.setVisible(not records)
+            self._empty.setText(EMPTY_TEXT if not self._records
+                                else '当前筛选没有符合的记录，把下拉换回「全部」试试。')
         if self._count_label is not None:
-            self._count_label.setText(f'最近 {len(records)} 场' if records else '')
+            total = len(self._records)
+            if not total:
+                self._count_label.setText('')
+            elif len(records) == total:
+                self._count_label.setText(f'最近 {total} 场')
+            else:
+                self._count_label.setText(f'筛出 {len(records)} 场 / 共 {total} 场')
 
     # --- 右键加入特殊排除 -------------------------------------------------------
 
     def _record_at(self, row: int):
-        if 0 <= row < len(self._records):
-            return self._records[row]
+        """表格第 row 行对应的记录（表格里只显示筛选后的行）。"""
+        if 0 <= row < len(self._rows):
+            return self._rows[row]
         return None
 
     def _on_menu(self, pos) -> None:
