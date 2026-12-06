@@ -1,0 +1,246 @@
+"""任务设定：左边选任务，右边直接改它的参数。
+
+参数表和原生任务页是同一份 config（同一个 ConfigForm），改完立即写回，
+所以两侧不会出现两套值。
+"""
+
+from PySide6.QtCore import Qt
+from PySide6.QtWidgets import QHBoxLayout, QVBoxLayout, QWidget
+
+from ok import og
+from ok.ui.qt.kit import Button, Label, Pill
+from ok.ui.qt.tasks.config_form import ConfigForm
+from ok.ui.qt.tasks.tasks_page import start_task, stop_task, task_active
+
+from src.ui import bd_theme
+from src.ui.bd_widgets import Card
+from src.ui.page import EtheriaPage
+from src.ui.widgets import IconBadge
+
+LIST_WIDTH = 236
+TASK_ICONS = (('超异象', 'gamepad'), ('竞技', 'users'), ('采样', 'camera'))
+
+
+def _executor():
+    return getattr(og, 'executor', None)
+
+
+def _tasks():
+    executor = _executor()
+    tasks = list(getattr(executor, 'onetime_tasks', None) or [])
+    return [task for task in tasks if getattr(task, 'visible', True)]
+
+
+def _task_icon(task) -> str:
+    name = getattr(task, 'name', '') or ''
+    for keyword, icon_name in TASK_ICONS:
+        if keyword in name:
+            return icon_name
+    return 'tasks'
+
+
+class TaskSettingsPage(EtheriaPage):
+
+    def __init__(self, parent=None):
+        super().__init__('任务设定', '这些参数与原生任务页共用同一份配置，改完立刻生效。', parent,
+                         object_name='task_settings_page')
+        self.buttons = {}
+        self.current = None
+        self.form = None
+        self.detail_layout = None
+        self.empty_label = None
+
+    # --- 构建 ---------------------------------------------------------------------
+
+    def build(self):
+        self._built = True
+        row = QHBoxLayout()
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(18)
+        row.addWidget(self._build_list(), 0)
+        row.addWidget(self._build_detail(), 1)
+        self.column.addLayout(row)
+        self.column.addStretch(1)
+        tasks = _tasks()
+        if tasks:
+            self.select(tasks[0])
+        else:
+            self._show_empty()
+        self.set_refresh_interval(1500)
+
+    def _build_list(self) -> Card:
+        card = Card(self, spacing=8)
+        card.setFixedWidth(LIST_WIDTH)
+        layout = card.layout_box()
+        layout.setContentsMargins(12, 14, 12, 14)
+        layout.setSpacing(6)
+        layout.addWidget(Label('任务', 'section', card))
+        for task in _tasks():
+            button = Button(task.name, icon=_task_icon(task), variant='subtle', parent=card)
+            button.setCheckable(True)
+            button.setMinimumHeight(38)
+            button.clicked.connect(lambda _checked=False, t=task: self.select(t))
+            layout.addWidget(button)
+            self.buttons[task] = button
+        layout.addStretch(1)
+        return card
+
+    def _build_detail(self) -> QWidget:
+        host = QWidget(self)
+        self.detail_layout = QVBoxLayout(host)
+        self.detail_layout.setContentsMargins(0, 0, 0, 0)
+        self.detail_layout.setSpacing(12)
+        return host
+
+    def _show_empty(self):
+        if self.detail_layout is None:
+            return
+        card = Card(self, fill=bd_theme.color('inset'), spacing=8)
+        layout = card.layout_box()
+        layout.setContentsMargins(18, 16, 18, 16)
+        layout.setSpacing(4)
+        layout.addWidget(Label('没有可设定的任务。', 'strong', card))
+        layout.addWidget(Label('检查 config 的 onetime_tasks 是否注册了任务。', 'secondary', card, word_wrap=True))
+        self.detail_layout.addWidget(card)
+
+    # --- 选择任务 -----------------------------------------------------------------
+
+    def select(self, task):
+        if self.detail_layout is None:
+            return
+        while self.detail_layout.count():
+            item = self.detail_layout.takeAt(0)
+            widget = item.widget()
+            if widget is not None:
+                widget.setParent(None)
+                widget.deleteLater()
+
+        for other, button in self.buttons.items():
+            checked = other is task
+            button.setChecked(checked)
+            button.set_variant('tonal' if checked else 'subtle')
+
+        head = Card(self, spacing=8)
+        head.setObjectName('metric_card')
+        head_layout = QHBoxLayout()
+        head_layout.setContentsMargins(0, 0, 0, 0)
+        head_layout.setSpacing(12)
+        # Card 自己在 __init__ 里就装了一个 QVBoxLayout（vbox(self, ...)），
+        # 再 QHBoxLayout(head) 就是给同一个控件装第二套布局：Qt 报警告、
+        # 两套布局把子控件摆在同一位置，任务名和说明叠在一起（pitfall #18）。
+        head.layout_box().addLayout(head_layout)
+        head_layout.addWidget(IconBadge(_task_icon(task), head, 34))
+        text = QVBoxLayout()
+        text.setContentsMargins(0, 0, 0, 0)
+        text.setSpacing(2)
+        text.addWidget(Label(task.name, 'title', head))
+        description = getattr(task, 'description', '') or ''
+        text.addWidget(Label(description or '这个任务没有额外说明。', 'secondary', head, word_wrap=True))
+        head_layout.addLayout(text, 1)
+        self._state_pill = Pill('', 'neutral', head)
+        head_layout.addWidget(self._state_pill, 0, Qt.AlignmentFlag.AlignTop)
+        self.detail_layout.addWidget(head)
+
+        wrap = Card(self, spacing=8)
+        wrap.setObjectName('metric_card')
+        wrap_layout = wrap.layout_box()
+        wrap_layout.setContentsMargins(18, 16, 18, 16)
+        wrap_layout.setSpacing(10)
+        self.form = ConfigForm(task, task.config, task.default_config, task.config_description, task.config_type)
+        wrap_layout.addWidget(self.form)
+        self.detail_layout.addWidget(wrap)
+
+        actions = QHBoxLayout()
+        actions.setContentsMargins(0, 0, 0, 0)
+        actions.setSpacing(8)
+        reset = Button('恢复默认', icon='reset', parent=self)
+        reset.clicked.connect(self._on_reset)
+        self.run_button = Button('单独执行', icon='play', variant='primary', parent=self)
+        self.run_button.clicked.connect(self._on_primary)
+        actions.addWidget(reset)
+        actions.addWidget(self.run_button)
+        actions.addStretch(1)
+        self.detail_layout.addLayout(actions)
+        self.detail_layout.addStretch(1)
+
+        self.current = task
+        self._sync_state()
+
+    def _sync_state(self):
+        task = self.current
+        if task is None or self.form is None:
+            return
+        running = bool(getattr(task, 'running', False))
+        active = running or task_active(task)
+        if running:
+            text, tone = '运行中', 'accent'
+        elif getattr(task, 'enabled', False):
+            text, tone = '已打开', 'success'
+        else:
+            text, tone = '未打开', 'neutral'
+        self._state_pill.setText(text)
+        self._state_pill.set_tone(tone)
+        self.form.setEnabled(not active)
+        self._sync_action(active)
+
+    def _sync_action(self, active):
+        button = getattr(self, 'run_button', None)
+        if button is None:
+            return
+        text = '停止执行' if active else '单独执行'
+        if button.text() != text:
+            button.setText(text)
+            button.set_icon('stop' if active else 'play')
+            button.set_variant('danger' if active else 'primary')
+            # 框架的 Button 把文字放在内部 QLabel 里，setText 不会通知外层重新量宽度，
+            # 于是从「单独执行」切成「停止执行」时按钮还是旧宽度，文字被裁掉。
+            button.layout().invalidate()
+            button.updateGeometry()
+            button.adjustSize()
+            button.setMinimumWidth(button.sizeHint().width() + 8)
+
+    # --- 动作 ---------------------------------------------------------------------
+
+    def _on_reset(self):
+        if self.form is None:
+            return
+        try:
+            self.form.config.reset_to_default()
+            self.form.update_config()
+            self.show_toast('已恢复默认值', tone='success')
+        except Exception as error:
+            self.show_toast(f'恢复失败：{error}', tone='danger')
+
+    def _on_primary(self):
+        if self.current is None:
+            return
+        if bool(getattr(self.current, 'running', False)) or task_active(self.current):
+            self._on_stop()
+        else:
+            self._on_run_once()
+
+    def _on_stop(self):
+        task = self.current
+        try:
+            request = getattr(task, 'request_stop', None)
+            if callable(request):
+                request()
+            stop_task(task)
+            self.show_toast('已发送停止请求，本轮采样收尾后结束', tone='success')
+        except Exception as error:
+            self.show_toast(f'停止失败：{error}', tone='danger')
+        self._sync_state()
+
+    def _on_run_once(self):
+        if self.current is None:
+            return
+        try:
+            start_task(self.current, self)
+        except Exception as error:
+            self.show_toast(f'启动失败：{error}', tone='danger')
+        self._sync_state()
+
+    def refresh(self):
+        if not self._built or self.current is None:
+            return
+        self._sync_state()

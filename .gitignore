@@ -1,0 +1,14 @@
+# 运行数据与产物：不进公开仓库
+/cache/
+/logs/
+/screenshots/
+/configs/
+/__pycache__/
+*.pyc
+# 根目录临时探针与截图
+/_probe_*
+/_rail*.png
+/_tray*.png
+/scroll_probe_result.txt
+*.bak
+*.bak_*

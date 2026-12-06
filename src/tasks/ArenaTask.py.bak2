@@ -1,0 +1,350 @@
+"""竞技场：主城 → 竞技之域 → 竞技场 → 选对手 → 确认快捷战斗为开 → 战斗 → 胜负分支 → 打满场次回主城。
+
+链路与坐标来自 2026-12-04 01:21 的界面采样（截图 + 点击记录 + 离线 OCR 对齐），全部按 0–1 相对值：
+  主城底栏「竞技之域」→ 落地页三张卡点「竞技场」
+  → 竞技场页右下「挑战」→ 选对手页（5 张对手卡）
+  → 点对手卡 → 浮层「防守阵容」里的「挑战」→ 战斗准备页
+  → 确认「快捷战斗」为开 → 右下「战斗」→ 结算（战斗胜利 / 战斗失败）
+  → 点空白回选对手页 → 输了点右下「刷新」换对手
+
+用户口径（2026-12-04）：
+  1) 对手固定选第二个；
+  2) 次数按场算（胜负都记一场，打满即停）；
+  3) 失败后刷新对手，成功不需要刷新；刷新剩余 0 次时直接选现有对手；
+  4) 打满后返回主页。
+"""
+
+import re
+import time
+
+import numpy as np
+
+from ok import CannotFindException, TaskDisabledException
+
+from src.tasks.BaseEtheriaTask import (
+    BOTTOM_NAV,
+    RIGHT_BOTTOM,
+    BaseEtheriaTask,
+    contains,
+    exact,
+)
+from src.tasks.EtheriaOneTimeTask import EtheriaOneTimeTask
+
+CONF_ROUNDS = '挑战场次'
+CONF_OPPONENT = '对手序号'
+CONF_TIMEOUT = '单场超时(秒)'
+
+# ---------------- 坐标（0–1 相对值，来自 2026-12-04 采样帧） ----------------
+
+# 主城底栏「竞技之域」兜底落点（底栏 9 个图标，y 中心约 0.909）
+MAIN_ARENA_TAB = (0.685, 0.909)
+
+# 竞技场大厅 / 竞技之域落地页左上「返回」箭头（无文字，只能用相对坐标）
+BACK_BUTTON = (0.072, 0.055)
+
+# 竞技之域落地页：「竞技场」卡中心（左起第一张；OCR 切碎时退化用它）
+ARENA_CARD = (0.289, 0.578)
+ARENA_CARD_AREA = (0.12, 0.24, 0.44, 0.86)
+
+# 竞技场页右下「挑战」
+ARENA_CHALLENGE = (0.880, 0.860)
+
+# 选对手页：5 张对手卡的中心（x），行中心 y
+OPPONENT_X = (0.152, 0.336, 0.516, 0.695, 0.877)
+OPPONENT_Y = 0.514
+
+# 对手卡浮层（防守阵容 + 券 ×1 + 挑战按钮）
+POPUP_AREA = (0.40, 0.26, 0.66, 0.80)
+POPUP_CHALLENGE = (0.518, 0.732)
+
+# 点卡后等浮层的窗口：这么长时间没出现，就再点一次同一张卡（最多 POPUP_RETRY 次）
+POPUP_WAIT = 3.0
+POPUP_RETRY = 1
+
+# 选对手页右下「刷新 x/5」
+REFRESH_BTN = (0.874, 0.933)
+REFRESH_AREA = (0.78, 0.88, 1.0, 1.0)
+REFRESH_RE = re.compile(r'(\d+)\s*[/|]\s*(\d+)')
+
+# 战斗准备页：右下「战斗」按钮 + 「快捷战斗」分段开关（关 | 开）
+# 注意：「快捷战斗」标签本身也含「战斗」二字且落在 y≈0.70，所以点按钮必须收窄到右下角，
+# 否则 OCR 精确匹配会先命中标签。
+BATTLE_BTN = (0.890, 0.850)
+BATTLE_AREA = (0.82, 0.78, 1.0, 1.0)
+SWITCH_OFF_X = 0.672
+SWITCH_ON_X = 0.737
+SWITCH_Y = (0.703, 0.690)  # 分段中心与偏上一点，白底取最大亮度更稳
+SWITCH_AREA = (0.62, 0.66, 0.80, 0.75)
+
+# 结算页点空白返回
+RESULT_BLANK = (0.55, 0.72)
+
+# ---------------- 判据文案 ----------------
+
+LIST_HINT = '请选择挑战对手'
+PREP_TEXTS = ('快捷战斗', '可上阵人数')
+WIN_TEXTS = ('战斗胜利', '获得奖励')
+LOSE_TEXTS = ('战斗失败',)
+RESULT_TEXTS = WIN_TEXTS + LOSE_TEXTS
+
+# 开关判定的亮度差（白底选中 vs 深色未选）
+SWITCH_DELTA = 40.0
+
+# 每次失败最多刷新一次；每日刷新上限 5 次，读不到就用本地计数兜底
+REFRESH_LIMIT = 5
+
+# 单场最多尝试进战斗 2 次（防死循环的内部上限，不做成配置）
+FIGHT_ATTEMPTS = 2
+
+
+class ArenaTask(EtheriaOneTimeTask, BaseEtheriaTask):
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.name = '竞技场'
+        self.description = '选第二个对手打竞技场，输了刷新换人，打满场次回主页'
+        self.default_config.update({
+            CONF_ROUNDS: 5,
+            CONF_OPPONENT: 2,
+            CONF_TIMEOUT: 600,
+        })
+        self.config_type.update({
+            CONF_ROUNDS: {'min': 1, 'max': 99},
+            CONF_OPPONENT: {'min': 1, 'max': 5},
+            CONF_TIMEOUT: {'min': 120, 'max': 3600},
+        })
+        self.config_description.update({
+            CONF_ROUNDS: '打满这么多场就停（胜负都算一场）',
+            CONF_OPPONENT: '固定选第几张对手卡（1–5，默认 2）',
+            CONF_TIMEOUT: '单场从进战斗到出结算最多等多久，超时算失败并停止',
+        })
+
+    # ---------------- 入口 ----------------
+
+    def run(self, *args, **kwargs):
+        super().run(*args, **kwargs)
+        try:
+            self.do_run()
+        except TaskDisabledException:
+            self.log_info('任务被手动停止')
+        except Exception as e:
+            self.record_failure(e)
+            self.log_error('竞技场任务异常结束', e)
+
+    def do_run(self):
+        rounds = int(self.config.get(CONF_ROUNDS, 5) or 5)
+        index = int(self.config.get(CONF_OPPONENT, 2) or 2)
+        timeout = float(self.config.get(CONF_TIMEOUT, 600) or 600)
+        index = min(max(index, 1), len(OPPONENT_X))
+
+        self.log_info(f'开始：打 {rounds} 场，固定选第 {index} 个对手，单场超时 {timeout:.0f}s')
+        if not self.leave_to_main():
+            raise CannotFindException('开始时没有回到主城')
+
+        self.enter_arena()
+
+        refresh_left = REFRESH_LIMIT
+        played = 0
+        while played < rounds and not self.exit_is_set():
+            if not self.on_list_page():
+                self.open_opponent_list()
+            refresh_left = self.read_refresh_left(refresh_left)
+
+            win = self.play_one(index, timeout)
+            played += 1
+            self.log_info(f'第 {played}/{rounds} 场结束：{"胜利" if win else "失败"}')
+
+            if played >= rounds or self.exit_is_set():
+                break
+
+            if not win:
+                if refresh_left > 0:
+                    self.refresh_opponent()
+                    refresh_left -= 1
+                else:
+                    self.log_info('刷新次数已用尽，直接选现有对手')
+
+        self.log_info(f'已完成 {played} 场，返回主页')
+        if not self.leave_to_main():
+            self.log_warning('没能自动返回主城，请手动退出竞技场')
+
+    def leave_to_main(self, time_out=45):
+        """逐级退回主城：竞技场大厅、竞技之域落地页用左上返回，其余交给 go_to_main。"""
+        for _ in range(3):
+            if self.is_main():
+                return True
+            if self.has_text(contains('赛季剩余')) or self.has_text(contains('巅峰竞技场')):
+                self.click_rel(*BACK_BUTTON, after_sleep=1.8, name='左上返回')
+                continue
+            break
+        return self.go_to_main(time_out=time_out)
+
+    # ---------------- 进入竞技场 ----------------
+
+    def enter_arena(self):
+        """主城 → 竞技之域 → 竞技场。"""
+        if not self.has_text(contains('竞技场')):
+            self.click_text(exact('竞技之域'), area=BOTTOM_NAV, time_out=6,
+                            after_sleep=1.5, name='底栏 竞技之域')
+        if not self.wait_screen(('竞技场', '巅峰竞技场'), time_out=15):
+            # 底栏没点开（可能被弹窗挡住或九宫格布局不同），给一次相对坐标兜底
+            self.click_rel(*MAIN_ARENA_TAB, after_sleep=1.5, name='底栏 竞技之域(兜底)')
+            if not self.wait_screen(('竞技场', '巅峰竞技场'), time_out=10):
+                self.dump_texts('进竞技之域失败，当前屏幕文本')
+                raise CannotFindException('没有进入竞技之域落地页')
+
+        box = self.find_text(exact('竞技场'), area=ARENA_CARD_AREA)
+        if box:
+            self.click(box, after_sleep=1.8, name='竞技场')
+        else:
+            self.click_rel(*ARENA_CARD, after_sleep=1.8, name='竞技场(兜底)')
+
+        if not self.wait_screen(('赛季剩余', '积分'), time_out=15):
+            self.dump_texts('进竞技场失败，当前屏幕文本')
+            raise CannotFindException('没有进入竞技场页')
+
+    # ---------------- 选对手 ----------------
+
+    def on_list_page(self):
+        return self.has_text(contains(LIST_HINT), area=(0.25, 0.0, 0.78, 0.12))
+
+    def open_opponent_list(self):
+        """竞技场页右下「挑战」→ 选对手页。"""
+        self.click_text(exact('挑战'), area=RIGHT_BOTTOM, time_out=8,
+                        after_sleep=1.5, name='挑战')
+        if not self.wait_screen((LIST_HINT,), time_out=15, area=(0.25, 0.0, 0.78, 0.12)):
+            self.dump_texts('进选对手页失败，当前屏幕文本')
+            raise CannotFindException('没有进入选择挑战对手页')
+
+    def pick_opponent(self, index):
+        """点第 index 张对手卡 → 等浮层出现 → 点浮层「挑战」。
+
+        浮层偶尔点一次不出来（合成点击在游戏里可能被吞），所以 POPUP_WAIT 秒内没看到
+        「防守阵容」就再点一次同一张卡，最多重试 POPUP_RETRY 次。
+        """
+        x = OPPONENT_X[index - 1]
+        for attempt in range(POPUP_RETRY + 1):
+            label = f'对手卡 {index}' if attempt == 0 else f'对手卡 {index}(重试)'
+            self.click_rel(x, OPPONENT_Y, after_sleep=0.8, name=label)
+            if self.wait_screen(('防守阵容',), time_out=POPUP_WAIT, area=POPUP_AREA):
+                break
+            self.log_warning(f'点第 {index} 张对手卡后 {POPUP_WAIT:g} 秒没出现防守阵容浮层')
+        else:
+            self.dump_texts('对手浮层没出来，当前屏幕文本')
+            raise CannotFindException(f'点第 {index} 张对手卡后没有弹出防守阵容浮层')
+
+        box = self.find_text(exact('挑战'), area=POPUP_AREA)
+        if box:
+            self.click(box, after_sleep=1.5, name='浮层 挑战')
+        else:
+            self.click_rel(*POPUP_CHALLENGE, after_sleep=1.5, name='浮层 挑战(兜底)')
+
+    # ---------------- 战斗 ----------------
+
+    def play_one(self, index, timeout):
+        """完整打一场，返回是否胜利。"""
+        self.pick_opponent(index)
+        if not self.wait_screen(PREP_TEXTS, time_out=25, area=(0.0, 0.6, 0.85, 0.90)):
+            self.dump_texts('没进战斗准备页，当前屏幕文本')
+            raise CannotFindException('没有进入战斗准备页')
+
+        self.ensure_quick_battle()
+        self.start_battle()
+        return self.wait_result(timeout)
+
+    def ensure_quick_battle(self):
+        """确认「快捷战斗」为开：靠分段控件的白底/深底亮度差判断，OCR 分不出选中态。"""
+        state = self.read_switch_state()
+        if state is None:
+            self.log_warning('快捷战斗开关状态读不出来，保持原样继续')
+            return
+        if state == 'on':
+            self.log_info('快捷战斗已是开')
+            return
+
+        self.log_info('快捷战斗是关，点开')
+        self.click_rel(SWITCH_ON_X, SWITCH_Y[0], after_sleep=1.0, name='快捷战斗 开')
+        state = self.read_switch_state()
+        if state == 'on':
+            self.log_info('快捷战斗已打开')
+        else:
+            self.log_warning(f'点了「开」之后开关读数为 {state}，继续执行')
+
+    def read_switch_state(self):
+        on = max((v for v in (self._luma_at(SWITCH_ON_X, y) for y in SWITCH_Y) if v is not None),
+                 default=None)
+        off = max((v for v in (self._luma_at(SWITCH_OFF_X, y) for y in SWITCH_Y) if v is not None),
+                  default=None)
+        if on is None or off is None:
+            return None
+        if on - off >= SWITCH_DELTA:
+            return 'on'
+        if off - on >= SWITCH_DELTA:
+            return 'off'
+        return None
+
+    def _luma_at(self, rel_x, rel_y):
+        frame = self.frame
+        if frame is None:
+            return None
+        arr = frame if isinstance(frame, np.ndarray) else np.array(frame)
+        if arr.ndim < 2:
+            return None
+        height, width = arr.shape[:2]
+        px = int(round(rel_x * width))
+        py = int(round(rel_y * height))
+        patch = arr[max(0, py - 3):py + 4, max(0, px - 3):px + 4]
+        if patch.size == 0:
+            return None
+        return float(patch.mean())
+
+    def start_battle(self):
+        box = self.find_text(exact('战斗'), area=BATTLE_AREA)
+        if box:
+            self.click(box, after_sleep=1.5, name='战斗')
+        else:
+            self.click_rel(*BATTLE_BTN, after_sleep=1.5, name='战斗(兜底)')
+        if not self.wait_battle_start(('波次', '战斗胜利', '战斗失败'), time_out=20):
+            raise CannotFindException('点「战斗」后既没进战斗也没进结算')
+
+    def wait_result(self, timeout):
+        """等结算并点空白回选对手页，返回是否胜利。"""
+        deadline = time.time() + timeout
+        while time.time() < deadline and not self.exit_is_set():
+            if self.has_text(contains('战斗失败')):
+                win = False
+                break
+            if self.has_text(contains('战斗胜利')) or self.has_text(contains('获得奖励')):
+                win = True
+                break
+            self.sleep(1.0)
+        else:
+            raise CannotFindException(f'等待结算超时（{timeout:.0f}s）')
+
+        self.sleep(1.0)
+        self.click_rel(*RESULT_BLANK, after_sleep=1.5, name='结算点空白')
+        if not self.wait_screen((LIST_HINT,), time_out=25, area=(0.25, 0.0, 0.78, 0.12)):
+            self.dump_texts('结算后没回选对手页，当前屏幕文本')
+            raise CannotFindException('结算后没有回到选择挑战对手页')
+        return win
+
+    # ---------------- 刷新 ----------------
+
+    def read_refresh_left(self, fallback):
+        box = self.find_text(contains('刷新'), area=REFRESH_AREA)
+        if not box:
+            return fallback
+        for hit in self.ocr(box=self.box_of_screen(*REFRESH_AREA)) or []:
+            match = REFRESH_RE.search(hit.name or '')
+            if match:
+                return int(match.group(1))
+        return fallback
+
+    def refresh_opponent(self):
+        box = self.find_text(contains('刷新'), area=REFRESH_AREA)
+        if box:
+            self.click(box, after_sleep=2.0, name='刷新对手')
+        else:
+            self.click_rel(*REFRESH_BTN, after_sleep=2.0, name='刷新对手(兜底)')
+        if not self.wait_screen((LIST_HINT,), time_out=15, area=(0.25, 0.0, 0.78, 0.12)):
+            self.log_warning('点了刷新但没看到对手列表，继续按原样选对手')

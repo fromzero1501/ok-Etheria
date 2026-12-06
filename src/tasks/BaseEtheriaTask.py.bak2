@@ -1,0 +1,178 @@
+"""伊瑟通用任务基类：只放「读屏 + 点击 + 回主界面」这类原语，不放具体业务。
+
+坐标一律用 0–1 相对值（框架按窗口尺寸换算），文字匹配一律用正则（框架对 str 是精确相等，
+对 re.Pattern 才做 search，所以这里统一 compile）。
+"""
+
+import re
+import time
+
+from ok import CannotFindException
+from ok.task.task import BaseTask
+
+# 主界面判定：底部导航
+MAIN_TEXTS = ('主线', '挑战', '超链协会', '竞技之域')
+
+# 通用关闭类按钮
+CLOSE_TEXTS = ('知道了', '关闭', '取消', '跳过')
+
+# 区域（0–1 相对坐标）
+FULL_AREA = (0.0, 0.0, 1.0, 1.0)
+BOTTOM_NAV = (0.0, 0.85, 1.0, 1.0)
+# 主城判定必须再收紧：竞技场大厅右下角的「挑战」按钮文字落在 y≈0.87，会被 BOTTOM_NAV 命中，
+# 导致把大厅误判成主城（竞技场任务收尾曾因此停在竞技场大厅）。主城底栏文字实际在 y≈0.95 以下。
+BOTTOM_NAV_STRICT = (0.0, 0.90, 1.0, 1.0)
+TAB_AREA = (0.02, 0.02, 0.98, 0.30)
+RIGHT_BOTTOM = (0.55, 0.70, 1.0, 1.0)
+
+# ---------------- 可选确认框（所有战斗 / 套预设入口共用） ----------------
+# 弹窗是居中款式，红色「确定」按钮位置一致（取消在左、确定在右）
+POPUP_CONFIRM_BTN = (0.577, 0.605)
+POPUP_CONFIRM_AREA = (0.48, 0.56, 0.68, 0.68)
+# 观察窗口：出现就点「确定」，等不到就立刻继续（不做固定长等待）
+POPUP_WAIT = 4.0
+
+# 点「战斗 / 前往挑战」后可能弹：源器或智壳空位未装载，是否确定进入战斗
+BATTLE_POPUP_TEXTS = ('源器或智壳空位未装载', '是否确定进入战斗')
+# 点预设「使用」后可能弹：该预设中的配装已被其他角色装备，是否继续使用
+PRESET_POPUP_TEXTS = ('配装已被其他角色装备', '是否继续使用')
+
+
+def exact(text):
+    return re.compile(r'^\s*' + re.escape(text) + r'\s*$')
+
+
+def contains(text):
+    return re.compile(re.escape(text))
+
+
+class BaseEtheriaTask(BaseTask):
+
+    def dump_texts(self, tag='当前屏幕文本', area=None):
+        """兜底诊断：把当前屏 OCR 到的全部文字打到日志，用来按真实文案校正匹配。"""
+        texts = self.ocr_texts(area)
+        self.log_info(f'{tag}: {texts}')
+        return texts
+
+    # ---------------- 读屏 ----------------
+
+    def ocr_texts(self, area=None):
+        boxes = self.ocr(box=self.box_of_screen(*area)) if area else self.ocr()
+        return [box.name for box in (boxes or [])]
+
+    def find_text(self, pattern, area=None):
+        boxes = self.ocr(box=self.box_of_screen(*area), match=pattern) if area else self.ocr(match=pattern)
+        return boxes[0] if boxes else None
+
+    def has_text(self, pattern, area=None):
+        return self.find_text(pattern, area) is not None
+
+    def has_any(self, texts, area=None):
+        for text in texts:
+            if self.has_text(contains(text), area):
+                return True
+        return False
+
+    # ---------------- 点击 ----------------
+
+    def click_text(self, pattern, area=None, time_out=5, after_sleep=0.5, name=None):
+        if isinstance(pattern, str):
+            pattern = contains(pattern)
+        box = self.wait_until(lambda: self.find_text(pattern, area), time_out=time_out)
+        if not box:
+            raise CannotFindException(f'没找到可点击的文本：{pattern.pattern}')
+        self.click(box, after_sleep=after_sleep, name=name or pattern.pattern)
+        return box
+
+    def click_any(self, texts, area=None, time_out=5, after_sleep=0.5):
+        pattern = re.compile('|'.join(re.escape(t) for t in texts))
+        return self.click_text(pattern, area, time_out=time_out, after_sleep=after_sleep)
+
+    def click_rel(self, x, y, after_sleep=0.5, name=None):
+        self.click_relative(x, y, after_sleep=after_sleep, name=name)
+
+    # ---------------- 可选确认框 ----------------
+
+    def click_popup_confirm(self, name='弹窗确定'):
+        """点居中弹窗里的红色「确定」（左边是「取消」，不能点错）。"""
+        box = self.find_text(exact('确定'), area=POPUP_CONFIRM_AREA)
+        if box:
+            self.click(box, after_sleep=1.2, name=name)
+        else:
+            self.click_rel(*POPUP_CONFIRM_BTN, after_sleep=1.2, name=f'{name}(兜底)')
+
+    def confirm_popup(self, texts, name, wait_time=POPUP_WAIT):
+        """可选确认框：出现就点「确定」，等不到就返回 False 继续往下走。"""
+        pattern = re.compile('|'.join(re.escape(t) for t in texts))
+        if not self.wait_until(lambda: self.has_text(pattern), time_out=wait_time):
+            self.log_info(f'没出现「{name}」弹窗，继续')
+            return False
+        self.click_popup_confirm(name)
+        return True
+
+    def confirm_battle_popup(self, wait_time=POPUP_WAIT):
+        """点「战斗 / 前往挑战」之后调用：处理「源器或智壳空位未装载」确认。"""
+        return self.confirm_popup(BATTLE_POPUP_TEXTS, '战前确认', wait_time)
+
+    def confirm_preset_popup(self, wait_time=POPUP_WAIT):
+        """点预设「使用」之后调用：处理「配装已被其他角色装备」确认。"""
+        return self.confirm_popup(PRESET_POPUP_TEXTS, '配装冲突确认', wait_time)
+
+    def wait_battle_start(self, texts, time_out=20, area=None):
+        """等战斗界面出现；期间弹出战前确认框就点掉，不额外加固定等待。
+
+        每轮只做一次 OCR，用同一份文本同时判「已进战斗」和「弹了确认框」。
+        """
+        hint = re.compile('|'.join(re.escape(t) for t in texts))
+        popup = re.compile('|'.join(re.escape(t) for t in BATTLE_POPUP_TEXTS))
+        deadline = time.time() + time_out
+        while time.time() < deadline:
+            names = self.ocr_texts(area)
+            if any(hint.search(name) for name in names):
+                return True
+            if any(popup.search(name) for name in names):
+                self.click_popup_confirm('战前确认')
+                continue
+            self.sleep(0.8)
+        return False
+
+    # ---------------- 界面状态 ----------------
+
+    def is_main(self):
+        if self.has_any(MAIN_TEXTS, BOTTOM_NAV_STRICT):
+            return True
+        # 宽松区域兜底，但排除竞技场大厅/竞技之域页（那里的「挑战」按钮和赛季文案会误命中）
+        if self.has_text(contains('周结算')) or self.has_text(contains('赛季剩余')):
+            return False
+        return self.has_any(MAIN_TEXTS, BOTTOM_NAV)
+
+    def close_popup(self):
+        """点掉可能挡路的弹窗；点不到就返回 False，由调用方决定下一步。"""
+        pattern = re.compile('|'.join(re.escape(t) for t in CLOSE_TEXTS))
+        box = self.find_text(pattern)
+        if not box:
+            return False
+        self.click(box, after_sleep=0.8, name='关闭弹窗')
+        return True
+
+    def wait_screen(self, texts, time_out=15, area=None):
+        return self.wait_until(lambda: self.has_any(texts, area), time_out=time_out)
+
+    def go_to_main(self, time_out=45):
+        """把界面拉回主城：已主城直接返回；否则关弹窗、ESC 兜底。"""
+        if self.is_main():
+            return True
+        for _ in range(4):
+            if self.close_popup():
+                self.sleep(0.5)
+                if self.is_main():
+                    return True
+                continue
+            self.send_key('esc')
+            self.sleep(1.0)
+            if self.is_main():
+                return True
+        if not self.is_main():
+            self.dump_texts('回主界面失败，当前屏幕文本')
+            return False
+        return True
