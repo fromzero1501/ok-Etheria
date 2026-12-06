@@ -100,6 +100,7 @@ class EtheriaApp:
         self.report = None
         self.task_settings = None
         self.dungeon = None
+        self.abyss = None
         self._redirecting = False
 
     # --- 框架回调 -----------------------------------------------------------------
@@ -436,12 +437,13 @@ class EtheriaApp:
 
     def _allowed(self, widget):
         return widget is not None and widget in (self.home, self.report, self.task_settings,
-                                                self.dungeon,
+                                                self.dungeon, self.abyss,
                                                 getattr(self.window, 'setting_tab', None))
 
     def _hide_native_pages(self, window):
-        """摘掉除四页 + 设置以外的所有侧栏项，页面本体隐藏但保留。"""
-        keep = {id(page) for page in (self.home, self.report, self.task_settings, self.dungeon)}
+        """摘掉除自建五页 + 设置以外的所有侧栏项，页面本体隐藏但保留。"""
+        keep = {id(page) for page in (self.home, self.report, self.task_settings,
+                                     self.dungeon, self.abyss)}
         setting = getattr(window, 'setting_tab', None)
         for key, page in list(window._pages.items()):
             if id(page) in keep or page is setting:
