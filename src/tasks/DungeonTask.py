@@ -133,7 +133,9 @@ PRESET_DRAG_Y_BOTTOM = 0.88
 PRESET_DRAG_Y_TOP = 0.28
 PRESET_DRAG_DURATION = 0.8
 PRESET_MAX_PAGES = 6
-PRESET_USE_MAX_DY = 0.30  # 「使用」与预设名字的纵向距离上限（屏高比例），配对用
+PRESET_USE_MAX_DY = 0.30  # 旧的上限，仅留作参考；现在按「下一张卡的上沿」定边界
+PRESET_SCROLL_SETTLE = 0.30  # 预设栏拖完等一下动画（原来 0.6）
+PRESET_CONFIRM_WAIT = 2.0  # 点「使用」后等确认框的极限（原来死等 4 秒）
 DOUBLE_AREA = (0.818, 0.772, 0.862, 0.822)   # 「2.5倍强攻」菱形所在小片（相对坐标）
 DOUBLE_POINT = (0.8396, 0.7972)               # 菱形中心，点一下切换
 DOUBLE_RED_RATIO = 0.005                      # 菱形里红勾的像素占比：关=0.0000、开=0.0391
@@ -1371,7 +1373,7 @@ class DungeonTask(EtheriaOneTimeTask, BaseEtheriaTask):
 
     def open_preset_panel(self):
         """编队页右侧那个只有图标的「预设」按钮，点开才出现预设列表。"""
-        self.click_rel(PRESET_ICON_X, PRESET_ICON_Y, after_sleep=0.7, name='预设图标')
+        self.click_rel(PRESET_ICON_X, PRESET_ICON_Y, after_sleep=0.45, name='预设图标')
 
     def preset_boxes(self):
         boxes = self.ocr(box=self.box_of_screen(*PRESET_AREA)) or []
@@ -1387,9 +1389,10 @@ class DungeonTask(EtheriaOneTimeTask, BaseEtheriaTask):
                             duration=PRESET_DRAG_DURATION, settle_time=0.3)
         self.log_info(f'预设栏{"上滑(往后翻)" if direction > 0 else "下滑(往前翻)"}')
 
-    def scroll_presets(self, direction=1):
-        """拖动预设栏；返回预设列表内容是否变化。"""
-        before = '|'.join(b.name or '' for b in self.preset_boxes())
+    def scroll_presets(self, direction=1, boxes=None):
+        """拖动预设栏；返回预设列表内容是否变化。boxes 传进来就不再多读一次屏。"""
+        before_boxes = self.preset_boxes() if boxes is None else boxes
+        before = '|'.join(b.name or '' for b in before_boxes)
         try:
             self.drag_presets(direction)
         except TaskDisabledException:
@@ -1397,64 +1400,78 @@ class DungeonTask(EtheriaOneTimeTask, BaseEtheriaTask):
         except Exception as error:
             self.log_info(f'拖动预设栏失败（{error}）')
             return False
-        self.sleep(0.6)
+        self.sleep(PRESET_SCROLL_SETTLE)
         after = '|'.join(b.name or '' for b in self.preset_boxes())
         return after != before
 
-    def _use_button_for(self, name_box):
-        """给一个预设名字框配它自己的「使用」按钮：优先名字下方最近的，其次上方最近的。"""
-        limit = PRESET_USE_MAX_DY * self.height
-        buttons = list(self.ocr(match=exact('使用')) or [])
-        below = [b for b in buttons if 0 <= b.y - name_box.y <= limit]
-        if below:
-            return min(below, key=lambda b: b.y)
-        above = [b for b in buttons if -limit <= b.y - name_box.y < 0]
-        if above:
-            return max(above, key=lambda b: b.y)
+    def _use_button_for(self, name_box, boxes=None):
+        """给一个预设名字框配它**自己那张卡**的「使用」。
+
+        用户反馈（2026-12-06 16:41「选预设配队还是有问题」）+ 真帧复核：卡片竖向排列，
+        名字 y=0.118/0.353/0.587/0.822 屏高，按钮在名字下方 0.163 屏高处；
+        最后一张卡（水草暗）的「使用」被下沿切掉时，旧的「取上方最近的」会借到**上一张卡**
+        的按钮，于是点下去套的是别人的阵容。现在改用卡片边界：
+        只认「名字下方、下一张卡名字之前」的那个「使用」，配不到就返回 None 由调用方下滚再看。
+        """
+        boxes = self.preset_boxes() if boxes is None else boxes
+        # 「使用」只可能在左侧预设栏里，裁一小块 OCR 快得多（整屏约 0.6 秒，这块约 0.3 秒）
+        buttons = sorted((self.ocr(box=self.box_of_screen(*PRESET_AREA), match=exact('使用')) or []),
+                         key=lambda b: b.y)
+        top = name_box.y
+        below_names = [b.y for b in boxes if b.y > top + 1]
+        bottom = min(below_names) if below_names else self.height * 1.2
+        inside = [b for b in buttons if top < b.y < bottom]
+        return min(inside, key=lambda b: b.y - top) if inside else None
+
+    @staticmethod
+    def _match_box(boxes, chars):
+        for box in boxes or []:
+            if {c for c in (box.name or '') if c in ATTR_CHARS} == chars:
+                return box
         return None
 
     def find_preset(self, chars):
         """在可滚动的预设列表里找属性字集合等于 chars 的预设，返回 (名字框, 使用框)。
 
-        用户反馈（2026-12-06 15:32「这一次 boss 是水草暗，但在预设队伍翻完了也没有选」）：
-        旧实现只在「名字下方 10~150px」这条死区里找「使用」，按钮不在窗口里就只打一行
-        日志、接着往后翻页走掉，翻完一遍也不回来——名字明明看见了却没选中。
-        现在：①按「名字下方最近的，其次上方最近的」配对按钮；②配不到就先点一下这个名字
-        把卡片选中、重读一次再配；③这一屏绝不空手离开，配不到才告警继续翻。
+        速度（2026-12-06 16:44 用户「点预设，找预设配对，再使用这一套流程要快」）：
+        面板刚打开时列表本来就在顶部，不再先「归位到顶部」白拖一次（省 1.5 秒左右）。
+        配对（同日真帧）：只认同一张卡里的「使用」；最后一张卡的按钮被下沿切掉时下滚一格再看，
+        绝不借上一张卡的按钮——借到了就会套错阵容。
         """
-        for _ in range(PRESET_MAX_PAGES):  # 先归位到顶部
-            if not self.scroll_presets(-1):
-                break
+        boxes = self.preset_boxes()
         for page in range(PRESET_MAX_PAGES):
-            boxes = self.preset_boxes()
             if not boxes:
                 self.ensure_preset_alive(f'第 {page + 1} 屏没读到预设')
-            target = None
-            for box in boxes:
-                if {c for c in (box.name or '') if c in ATTR_CHARS} == chars:
-                    target = box
-                    break
+                boxes = self.preset_boxes()
+            target = self._match_box(boxes, chars)
             if target is not None:
-                button = self._use_button_for(target)
+                button = self._use_button_for(target, boxes)
+                if button is None and not [b for b in boxes if b.y > target.y + 1]:
+                    self.log_info(f'预设「{target.name}」是最后一张卡，它的「使用」被下沿挡住了，往下滚一点再看')
+                    if self.scroll_presets(1, boxes):
+                        boxes = self.preset_boxes()
+                        again = self._match_box(boxes, chars)
+                        if again is not None:
+                            target = again
+                            button = self._use_button_for(target, boxes)
                 if button is None:
                     self.log_info(f'第 {page + 1} 屏看到预设「{target.name}」（y={int(target.y)}），'
-                                  f'没配到它的「使用」，先点一下这个名字把它选中')
-                    self.click(target, after_sleep=0.4, name=f'选中预设 {target.name}')
-                    again = None
-                    for box in self.preset_boxes():
-                        if {c for c in (box.name or '') if c in ATTR_CHARS} == chars:
-                            again = box
-                            break
-                    target = again or target
-                    button = self._use_button_for(target)
+                                  f'没配到同一张卡的「使用」，先点一下这个名字把它选中')
+                    self.click(target, after_sleep=0.35, name=f'选中预设 {target.name}')
+                    boxes = self.preset_boxes()
+                    again = self._match_box(boxes, chars)
+                    if again is not None:
+                        target = again
+                        button = self._use_button_for(target, boxes)
                 if button is not None:
                     self.log_info(f'第 {page + 1} 屏：预设「{target.name}」y={int(target.y)}，'
                                   f'配到「使用」y={int(button.y)}')
                     return target, button
                 self.log_warning(f'第 {page + 1} 屏预设「{target.name}」选中了也没出现「使用」按钮，'
                                  f'这一屏先跳过（{page + 1}/{PRESET_MAX_PAGES}）')
-            if not self.scroll_presets(1):
+            if not self.scroll_presets(1, boxes):
                 break
+            boxes = self.preset_boxes()
         return None, None
 
     # ---------------- 阵容记忆（只在本次执行内有效） ----------------
@@ -1508,15 +1525,44 @@ class DungeonTask(EtheriaOneTimeTask, BaseEtheriaTask):
             self.log_warning(f'{where}：已经回到 boss 选择页（boss 被杀掉或配对超时），放弃这次套用')
             raise BossInterrupted(f'选预设时被打断了：{where} 时已回到 boss 选择页')
 
-    def wait_preset_popup_gone(self, time_out=6.0):
+    def confirm_preset_popup_fast(self, time_out=PRESET_CONFIRM_WAIT):
+        """点完「使用」的确认框：出来就点，没出来就尽快放行。
+
+        旧的 confirm_popup 用 wait_until 死等 POPUP_WAIT=4 秒，日志里能看到
+        「使用 → 没出现配装冲突确认弹窗」之间整整 5 秒；而实战里它只影响是否点「确定」，
+        不值得为它停 4 秒（用户 2026-12-06 16:44 要求这套流程要快）。
+        """
+        start = time.time()
+        clicked = False
+        while True:
+            self.invalidate_ocr()
+            names = [getattr(b, 'name', '') or '' for b in (self._screen_boxes() or [])]
+            popup = any('是否继续使用' in n or '已被其他角色装备' in n for n in names)
+            if popup:
+                self.click_popup_confirm('配装冲突确认')
+                self.log_info('点了配装冲突弹窗的「确定」')
+                return True
+            elapsed = time.time() - start
+            if elapsed >= time_out:
+                self.log_info('没出现「配装冲突确认」弹窗，继续')
+                return False
+            if elapsed >= 0.35 and not any(n.strip() == '使用' for n in names):
+                return False  # 编队浮层已经关掉、也没有弹窗，就是没弹
+            self.sleep(0.12)
+
+    def wait_preset_popup_gone(self, time_out=3.0):
         """「是否继续使用？」弹窗消失才算套用生效——不信点击返回值，信屏幕。"""
         deadline = time.time() + time_out
+        retried = False
         while time.time() < deadline:
             if not self.has_text(contains('是否继续使用')):
                 if self.back_on_coop_page():
                     raise BossInterrupted('关弹窗时已经回到 boss 选择页')
                 return True
-            self.sleep(0.4)
+            if not retried:
+                retried = True
+                self.click_popup_confirm('配装冲突确认(补点)')
+            self.sleep(0.15)
         return False
 
     def apply_preset(self, chars):
@@ -1542,14 +1588,14 @@ class DungeonTask(EtheriaOneTimeTask, BaseEtheriaTask):
             raise CannotFindException(f'预设列表里没有属性为 {sorted(chars)} 的预设')
         use_x = int(button.x + button.width / 2)
         use_y = int(button.y + button.height / 2)
-        self.click(use_x, use_y, after_sleep=0.8, name=f'使用预设 {target.name}')
+        self.click(use_x, use_y, after_sleep=0.5, name=f'使用预设 {target.name}')
         self.current_preset = (target.name or '').strip()
         if self.has_text(exact('使用')):  # 浮层还在 = 这一下没生效，同点再点一次
             self.log_info(f'点了「使用预设 {self.current_preset}」浮层还没关，同点再点一次')
-            self.click(use_x, use_y, after_sleep=0.8, name=f'再点一次使用预设 {self.current_preset}')
+            self.click(use_x, use_y, after_sleep=0.5, name=f'再点一次使用预设 {self.current_preset}')
         self.ensure_preset_alive('点完「使用」')
         # 可能弹「该预设中的配装已被其他角色装备，是否继续使用？」→ 点确定
-        self.confirm_preset_popup()
+        self.confirm_preset_popup_fast()
         if not self.wait_preset_popup_gone():
             self.log_warning(f'配装冲突弹窗没关掉，预设「{self.current_preset}」没套上，这次不记录')
             raise CannotFindException('点了「使用」但配装冲突弹窗没关掉，阵容没套上')

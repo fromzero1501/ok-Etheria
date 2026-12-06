@@ -280,9 +280,9 @@ class BaseEtheriaTask(BaseTask):
         """点居中弹窗里的红色「确定」（左边是「取消」，不能点错）。"""
         box = self.find_text(exact('确定'), area=POPUP_CONFIRM_AREA)
         if box:
-            self.click(box, after_sleep=1.2, name=name)
+            self.click(box, after_sleep=0.5, name=name)
         else:
-            self.click_rel(*POPUP_CONFIRM_BTN, after_sleep=1.2, name=f'{name}(兜底)')
+            self.click_rel(*POPUP_CONFIRM_BTN, after_sleep=0.5, name=f'{name}(兜底)')
 
     def confirm_popup(self, texts, name, wait_time=POPUP_WAIT):
         """可选确认框：出现就点「确定」，等不到就返回 False 继续往下走。"""

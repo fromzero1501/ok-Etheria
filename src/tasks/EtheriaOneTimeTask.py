@@ -80,8 +80,8 @@ class EtheriaOneTimeTask:
 
         用户口径（2026-12-06）：「不是关掉游戏，是不让它最前端。超异象狂潮是前台任务开始前
         会提到最前端，如果终止或结束，需要恢复原状（非最前端）。」
-        顺序：取消置顶 → 压到 z 序底部 → 若它仍是前台窗口，把前台交回宿主应用；
-        宿主窗口找不到就最小化游戏（总之不留在最前）。
+        顺序（用户 2026-12-06 16:41「取消最前端即可，不需要把游戏置到最底端」）：
+        取消置顶 → 若它仍是前台窗口，把前台交回宿主应用。不压 z 序底部、不最小化。
         闸门：只在这次真跑过时动手；队列里还有任务/作业就留给下一个；一轮只做一次；
         OK_KEEP_GAME=1 可临时关掉。
         """
@@ -117,8 +117,7 @@ class EtheriaOneTimeTask:
         try:
             flags = win32con.SWP_NOMOVE | win32con.SWP_NOSIZE | win32con.SWP_NOACTIVATE
             win32gui.SetWindowPos(hwnd, win32con.HWND_NOTOPMOST, 0, 0, 0, 0, flags)
-            win32gui.SetWindowPos(hwnd, win32con.HWND_BOTTOM, 0, 0, 0, 0, flags)
-            self.log_info('收尾：游戏窗口已取消置顶并降到下层')
+            self.log_info('收尾：游戏窗口已取消置顶（不置底、不最小化）')
             if win32gui.GetForegroundWindow() != hwnd:
                 return
             host = self._host_hwnd()
@@ -128,8 +127,7 @@ class EtheriaOneTimeTask:
                 except Exception as error:
                     self.log_info(f'收尾：把前台交回 ok-Etheria 失败（{error!r}）')
             if win32gui.GetForegroundWindow() == hwnd:
-                win32gui.ShowWindow(hwnd, win32con.SW_MINIMIZE)
-                self.log_info('收尾：游戏仍在最前，已最小化')
+                self.log_info('收尾：游戏仍是前台窗口（宿主没拿到前台），不再压底、不最小化')
             else:
                 self.log_info('收尾：前台已交给 ok-Etheria')
         except Exception as error:
