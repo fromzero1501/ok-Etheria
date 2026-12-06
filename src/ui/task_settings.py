@@ -622,6 +622,7 @@ class TaskSettingsPage(EtheriaPage):
         self.rows = {}
         self.current = None
         self.form = None
+        self._form_snapshot = None
         self.detail_layout = None
         self.empty_label = None
         self.today_cell = None
@@ -936,6 +937,7 @@ class TaskSettingsPage(EtheriaPage):
             body.addWidget(self._build_page_link(card, *link))
         else:
             self.form = ConfigPanel(task, card)
+            self._form_snapshot = dict(getattr(task, 'config', None) or {})
             body.addWidget(self.form)
 
         if self.form is not None:
@@ -1122,6 +1124,26 @@ class TaskSettingsPage(EtheriaPage):
             self.show_toast(f'启动失败：{error}', tone='danger')
         self._sync_state()
 
+    def _sync_form_values(self):
+        """别的页面（「超异象狂潮」）改了同一份配置时，把参数行重建一次。
+
+        参数行的编辑器只在用户动控件时写 config，别处写进去它不会自己跟着变，
+        所以每轮 refresh 比一次快照，值变了才重建，避免白重建。
+        """
+        form = self.form
+        config = getattr(form, 'config', None) if form is not None else None
+        if config is None:
+            self._form_snapshot = None
+            return
+        current = dict(config)
+        if current == self._form_snapshot:
+            return
+        self._form_snapshot = current
+        try:
+            form.update_config()
+        except Exception as error:
+            self.log_warning(f'参数行重建失败：{error}')
+
     def refresh(self):
         if not self._built:
             return
@@ -1132,3 +1154,4 @@ class TaskSettingsPage(EtheriaPage):
         self._sync_rows()
         self._sync_stats()
         self._sync_state()
+        self._sync_form_values()

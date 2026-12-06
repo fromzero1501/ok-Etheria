@@ -119,6 +119,7 @@ class EtheriaApp:
         from ok.ui.qt.kit import theme
 
         from src.ui import style as ui_style
+        from src.ui.abyss_page import AbyssPage
         from src.ui.dungeon_page import DungeonPage
         from src.ui.home import HomePage
         from src.ui.report import ReportPage
@@ -135,6 +136,7 @@ class EtheriaApp:
         self.report = ReportPage(window)
         self.task_settings = TaskSettingsPage(window)
         self.dungeon = DungeonPage(window)
+        self.abyss = AbyssPage(window)
         self.home.goto_report = lambda: window.switch_to(self.report)
         self.task_settings.goto_dungeon = lambda: window.switch_to(self.dungeon)
 
@@ -142,6 +144,7 @@ class EtheriaApp:
         window.add_page(self.report, 'history', '今日报表')
         window.add_page(self.task_settings, 'pen', '任务设定')
         window.add_page(self.dungeon, 'gamepad', '副本挑战')
+        window.add_page(self.abyss, 'bolt', '超异象狂潮')
 
         self._hide_native_pages(window)
         self._float_sidebar(window)
