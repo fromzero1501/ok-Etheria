@@ -167,6 +167,9 @@ MINUS_WIDTH_RANGE = (0.020, 0.055)
 MINUS_HEIGHT_RANGE = (0.020, 0.070)
 REFILL_PANEL_TEXTS = ('异常值清理', '请选择使用道具')
 REFILL_CONFIRM_AREA = (0.38, 0.66, 0.62, 0.80)
+# 买体力面板：左边「抑制剂」的数量文本 + 右边「海德拉晶钻」的图标位置（1414x794 实测）
+REFILL_ITEM_COUNT_AREA = (0.42, 0.49, 0.50, 0.55)
+REFILL_DIAMOND_POINT = (0.548, 0.450)
 
 # 战后战绩：结算页左上「获得战绩」下面那个数；低于阈值就把 (boss, 阵容) 写进特殊排除
 RESULT_SCORE_AREA = (0.03, 0.27, 0.34, 0.42)
@@ -548,6 +551,31 @@ class DungeonTask(EtheriaOneTimeTask, BaseEtheriaTask):
             return (center_x / width, center_y / height)
         return None
 
+    def pick_refill_item(self):
+        """左边「抑制剂」数量为 0 时改点右边的「海德拉晶钻」。
+
+        用户 2026-12-06 17:08 口径：「如果左边的道具数量为0，就点右边的道具。」
+        数量文本形如「1/0」（拥有/需要）：取 / 前那个数；读不到或为 0 都按「没有抑制剂」处理，
+        改点右边图标并用提问行是否出现「晶钻」做回执——回执照不上只告警，不打断。
+        """
+        owned = None
+        for box in self.ocr(box=self.box_of_screen(*REFILL_ITEM_COUNT_AREA)) or []:
+            found = re.match(r'\s*(\d+)', getattr(box, 'name', '') or '')
+            if found:
+                owned = int(found.group(1))
+                break
+        if owned:
+            self.log_info(f'买体力：左边抑制剂还有 {owned} 个，直接用它清空')
+            return True
+        self.log_info(f'买体力：左边抑制剂数量为 {owned if owned is not None else "读不到"}，改点右边的海德拉晶钻')
+        self.click_rel(REFILL_DIAMOND_POINT[0], REFILL_DIAMOND_POINT[1],
+                       after_sleep=0.6, name='选择海德拉晶钻')
+        if self.has_text(contains('晶钻')):
+            self.log_info('买体力：已切到海德拉晶钻')
+            return True
+        self.log_warning('买体力：点了右边道具，但提问行里没看到「晶钻」，照常点确定（要花钱也照点）')
+        return False
+
     def refill_stamina(self, before=None):
         """点右上角「−」→「异常值清理」面板 →「确定」，用 1 个抑制剂把体力清零。
 
@@ -569,6 +597,8 @@ class DungeonTask(EtheriaOneTimeTask, BaseEtheriaTask):
         if not self.wait_screen(REFILL_PANEL_TEXTS, time_out=8):
             self.dump_texts('点减号后没看到异常值清理面板')
             return False
+
+        self.pick_refill_item()
 
         confirm = None
         for box in self.ocr(box=self.box_of_screen(*REFILL_CONFIRM_AREA), match=exact('确定')) or []:
@@ -1652,40 +1682,30 @@ class DungeonTask(EtheriaOneTimeTask, BaseEtheriaTask):
         names = self.screen_texts() if names is None else names
         return any(t in name for t in RESULT_MARKERS for name in names)
 
-    def back_to_coop_page(self, time_out=12.0):
-        """结算页 → 点空白返回协战页。
+    def back_to_coop_page(self):
+        """结算页 → 点一次空白、等 1 秒，一直重复到真的回到协战页。
 
-        用户 2026-12-06 16:56 原话「脚本卡在这个页面了」：旧实现只点一次 `BLANK_CLICK=(0.82,0.78)`
-        （那一枪落在角色立绘上、不生效），然后 `wait_screen(..., time_out=20)` 闷等 20 秒，
-        超时抛异常——日志里 16:54:11 点完空白返回就再也没有下一行。
-        现在：每轮先读一屏判「回到协战页没有」，没回就按 `RESULT_BLANK_POINTS` 轮换落点再点，
-        有「点击空白处返回」这几个字就直接点那行字；都不行最后按一下 ESC。
+        用户 2026-12-06 17:07 定口径：「结算页是点一次等 1 秒，一直到返回协战页。没有 12 秒的事。」
+        所以这里不设总超时：没回到协战页就一直点下去，只有用户停止（stop_requested）才退出。
+        每轮先读一屏判状态，没回就点一次——有「点击空白处返回」那一行就点它，否则三个落点轮换——
+        然后等 1 秒再判。结算页比较卡，点一次常常没反应。
         """
-        deadline = time.time() + time_out
         tries = 0
-        while time.time() < deadline:
+        while True:
+            if self.stop_requested():
+                raise TaskDisabledException()
             self.invalidate_ocr()
             names = self.screen_texts()
             if any(('追查异象' in n) or ('世界发现' in n) for n in names):
+                if tries:
+                    self.log_info(f'结算页点了 {tries} 下，回到协战页')
                 return
             box = self.find_text(contains('点击空白处返回'))
+            tries += 1
             if box is not None:
-                tries += 1
-                self.click(box, after_sleep=0.45, name=f'点「点击空白处返回」({tries})')
+                self.click(box, after_sleep=0.0, name=f'点「点击空白处返回」({tries})')
             else:
-                point = RESULT_BLANK_POINTS[tries % len(RESULT_BLANK_POINTS)]
-                tries += 1
-                self.click_rel(point[0], point[1], after_sleep=0.45,
+                point = RESULT_BLANK_POINTS[(tries - 1) % len(RESULT_BLANK_POINTS)]
+                self.click_rel(point[0], point[1], after_sleep=0.0,
                                name=f'点空白返回({tries}，{point[0]:.2f},{point[1]:.2f})')
-            self.sleep(0.2)
-        # 用户 2026-12-06 17:03：「结算页面比较卡，点一次可能没反应，需要连续点击，
-        # 直到它返回到协战页面。」→ 超时前那一轮可能正好落在动画里，再补三下、每下换落点。
-        for extra in range(3):
-            self.click_rel(*RESULT_BLANK_POINTS[extra % len(RESULT_BLANK_POINTS)],
-                           after_sleep=0.3, name=f'结算页补点({extra + 1}/3)')
-            if self.wait_screen(('追查异象', '世界发现'), time_out=1.5):
-                return
-        self.send_key('esc')
-        if self.wait_screen(('追查异象', '世界发现'), time_out=3):
-            return
-        raise CannotFindException('结算后没有回到协战页')
+            self.sleep(1.0)
