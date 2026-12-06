@@ -45,6 +45,7 @@ CONF_TIMEOUT = '单场超时(秒)'
 CONF_MIN_REMAIN = '最低剩余分数'
 CONF_STAMINA_LIMIT = '体力可打上限'
 CONF_AUTO_REFILL = '自动买体力'
+CONF_DOUBLE = '2.5倍强攻'
 CONF_SKIP_NAMES = '不打的boss名单'
 CONF_ALLOWED_THREE = '允许的三属性组合'
 CONF_EXCLUDES = '特殊排除'
@@ -133,6 +134,10 @@ PRESET_DRAG_Y_TOP = 0.28
 PRESET_DRAG_DURATION = 0.8
 PRESET_MAX_PAGES = 6
 PRESET_USE_MAX_DY = 0.30  # 「使用」与预设名字的纵向距离上限（屏高比例），配对用
+DOUBLE_AREA = (0.818, 0.772, 0.862, 0.822)   # 「2.5倍强攻」菱形所在小片（相对坐标）
+DOUBLE_POINT = (0.8396, 0.7972)               # 菱形中心，点一下切换
+DOUBLE_RED_RATIO = 0.005                      # 菱形里红勾的像素占比：关=0.0000、开=0.0391
+DOUBLE_TOGGLE_TRIES = 2                       # 点不开最多再补一下，不无限点
 
 # 右上角体力读数（GameUI 右上角「X/100」）。实测同一区域还有「异常值」一类数字，
 # 所以只在协战页读，并且每次读到的值都写日志，便于对照。
@@ -188,6 +193,7 @@ class DungeonTask(EtheriaOneTimeTask, BaseEtheriaTask):
             CONF_TIMEOUT: 1200,
             CONF_STAMINA_LIMIT: 70,
             CONF_AUTO_REFILL: True,
+            CONF_DOUBLE: True,
             CONF_SKIP_NAMES: SKIP_NAMES_DEFAULT,
             CONF_ALLOWED_THREE: ALLOWED_THREE_DEFAULT,
             CONF_EXCLUDES: EXCLUDES_DEFAULT,
@@ -211,6 +217,7 @@ class DungeonTask(EtheriaOneTimeTask, BaseEtheriaTask):
             CONF_TIMEOUT: '单场最长等多久，超时算失败',
             CONF_STAMINA_LIMIT: '右上角体力读数超过这个值就结束本任务（打一场 -30，上限 100，所以 70 是最后一次机会）',
             CONF_AUTO_REFILL: '体力超过可打上限时，点右上角减号用 1 个抑制剂清空异常值',
+            CONF_DOUBLE: '选中 boss 后检查「2.5倍强攻」是否已勾上，没勾就点一下菱形（全局开关，一局只查一次）',
             CONF_SKIP_NAMES: '不打的 boss 名字，多个用逗号或空格隔开（读右侧大字名字比对，命中整个 boss 跳过）',
             CONF_ALLOWED_THREE: '三属性 boss 里允许打的组合，一行一个，顺序随意（如 火水暗）',
             CONF_EXCLUDES: '特殊排除：一行一条「boss名=三属性组合」，表示这个 boss 在这种属性要求下不打；# 开头为注释',
@@ -238,6 +245,7 @@ class DungeonTask(EtheriaOneTimeTask, BaseEtheriaTask):
 
         # 阵容记录只在本次执行内有效：每次开跑都从 0 开始记（用户口径 2026-12-06 03:36）
         self._preset_team = None
+        self._double_checked = False
         self.log_info(f'开始：副本「{dungeon}」，页签「{tab}」，协战次数目标 {target}，体力可打上限 {stamina_limit}')
         # 带前台点击的脚本先亮窗口：第一发物理点击若还要自己抢前台，抢的那一瞬光标一跳，
         # 游戏会当成「按住 + 位移」把卡片拖一下（2026-12-06 用户实测：在游戏前台执行就不拖）。
@@ -636,6 +644,56 @@ class DungeonTask(EtheriaOneTimeTask, BaseEtheriaTask):
 
     # ---------------- 挑 boss ----------------
 
+    def double_attack_on(self):
+        """「2.5倍强攻」是否已勾上：菱形里出现红色对勾就是开着。
+
+        实测（1414x794 真帧）：关着时该片红像素占比 0.0000，开着时 0.0391，
+        所以用「红勾占比」判，不用 OCR（那片只有菱形，不会误读别的字）。
+        """
+        frame = self.grab()
+        if frame is None:
+            return None
+        height, width = frame.shape[:2]
+        x0, y0 = int(DOUBLE_AREA[0] * width), int(DOUBLE_AREA[1] * height)
+        x1, y1 = int(DOUBLE_AREA[2] * width), int(DOUBLE_AREA[3] * height)
+        patch = frame[y0:y1, x0:x1]
+        if getattr(patch, 'size', 0) == 0:
+            return None
+        blue = patch[:, :, 0].astype(int)
+        green = patch[:, :, 1].astype(int)
+        red = patch[:, :, 2].astype(int)
+        hits = int(((red > 120) & (red - np.maximum(green, blue) > 60)).sum())
+        return hits / float(patch.shape[0] * patch.shape[1]) >= DOUBLE_RED_RATIO
+
+    def ensure_double_attack(self):
+        """「2.5倍强攻」是全局开关：选中 boss、挑战按钮出来后确认一次，没开就点菱形。
+
+        用户口径（2026-12-06 16:18）：「不是每个 boss 都要点，开启之后所有 boss 都是开启的」，
+        所以本次执行只查一次（`_double_checked`），失败也不打断战斗，只告警。
+        """
+        if getattr(self, '_double_checked', False):
+            return True
+        self._double_checked = True
+        if not self.config.get(CONF_DOUBLE, True):
+            self.log_info('「2.5倍强攻」配置里是关的，跳过检查')
+            return False
+        state = self.double_attack_on()
+        if state is None:
+            self.log_warning('读不到屏幕，跳过「2.5倍强攻」检查')
+            return False
+        if state:
+            self.log_info('「2.5倍强攻」已经是开启状态')
+            return True
+        for index in range(1, DOUBLE_TOGGLE_TRIES + 1):
+            self.click_rel(DOUBLE_POINT[0], DOUBLE_POINT[1], after_sleep=0.6, name='2.5倍强攻')
+            state = self.double_attack_on()
+            if state:
+                self.log_info(f'「2.5倍强攻」已点开（第 {index} 下，菱形里出现红色对勾）')
+                return True
+            self.log_info(f'点了第 {index} 下「2.5倍强攻」，菱形里还没看到对勾')
+        self.log_warning('「2.5倍强攻」点不开（菱形里一直没对勾），这次照常打，只是没有加成')
+        return False
+
     def pick_boss(self):
         """往返扫 boss 列表：固定落点点一次 → 读右侧详情 → 判要不要跳过 → 滚一行。
 
@@ -717,6 +775,8 @@ class DungeonTask(EtheriaOneTimeTask, BaseEtheriaTask):
         if ok:
             self.current_boss = boss
             self.current_boss_attrs = frozenset(info.get('attrs') or [])
+            # 选中 boss、右下「挑战」出现之后才能真正点到「2.5倍强攻」（用户口径 2026-12-06 16:19）
+            self.ensure_double_attack()
             return chars
         return None
 
