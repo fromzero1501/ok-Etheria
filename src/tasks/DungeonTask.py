@@ -50,6 +50,17 @@ CONF_SKIP_NAMES = '不打的boss名单'
 CONF_ALLOWED_THREE = '允许的三属性组合'
 CONF_EXCLUDES = '特殊排除'
 CONF_SCORE_FLOOR = '战绩排除阈值'
+CONF_CLAIM_AFTER = '结束后领战绩与通行证'
+
+# 收工领奖：几何来自采样 20261206_171032（客户区 1414x794）
+RECORD_BTN_POINT = (0.416, 0.867)        # 协战页底栏「战绩」（助战 0.333 / 战绩 0.416 / 特化 0.50 / 商店 0.582 / 战报 0.665）
+RECORD_CLAIM_AREA = (0.72, 0.24, 0.90, 0.92)   # 战绩页右侧「领取」那一列
+RECORD_BACK_POINT = (0.069, 0.053)       # 左上返回箭头
+RECORD_MAX_CLAIM = 20                    # 一次最多点几下「领取」（防死循环）
+PASS_ENTRY_POINT = (0.907, 0.326)        # 活动页右侧「异象通行证」
+PASS_TAB_TASK = (0.804, 0.268)           # 通行证页签「讨伐任务」
+PASS_TAB_REWARD = (0.507, 0.266)         # 通行证页签「讨伐奖励」
+PASS_CLAIM_TRIES = 3                     # 每个页签最多点几下「一键领取」
 
 TABS = ('日常挑战', '试炼挑战', '限时活动')
 
@@ -211,6 +222,7 @@ class DungeonTask(EtheriaOneTimeTask, BaseEtheriaTask):
             CONF_ALLOWED_THREE: ALLOWED_THREE_DEFAULT,
             CONF_EXCLUDES: EXCLUDES_DEFAULT,
             CONF_SCORE_FLOOR: SCORE_FLOOR_DEFAULT,
+            CONF_CLAIM_AFTER: True,
         })
         self.config_type.update({
             CONF_TAB: {'type': 'drop_down', 'options': list(TABS)},
@@ -248,6 +260,101 @@ class DungeonTask(EtheriaOneTimeTask, BaseEtheriaTask):
         except Exception as e:
             self.record_failure(e)
             self.log_error('超异象狂潮任务异常结束', e)
+
+    # ---------------- 收工领奖：异象战绩 / 异象通行证 ----------------
+
+    def on_battle_record_page(self):
+        return self.has_any(('异象战绩', '好友战绩'))
+
+    def claim_battle_records(self):
+        """领「异象战绩」里每条战报的奖励。
+
+        用户 2026-12-06 17:19 口径：领战绩**不用滚动**——领掉一条，下面那条自己会上去，
+        所以只要一直点「领取」就行（采样 20261206_171032 里就是同一落点连点 9 次）。
+        """
+        if not self.on_battle_record_page():
+            self.click_rel(RECORD_BTN_POINT[0], RECORD_BTN_POINT[1], after_sleep=0.8, name='底栏「战绩」')
+            if not self.wait_until(self.on_battle_record_page, time_out=8.0):
+                raise CannotFindException('点了底栏「战绩」没进异象战绩页')
+        claimed = 0
+        for _ in range(RECORD_MAX_CLAIM):
+            if self.stop_requested():
+                raise TaskDisabledException()
+            box = self.find_text(exact('领取'), RECORD_CLAIM_AREA)
+            if box is None:
+                break
+            self.click(box, after_sleep=0.6, name=f'领取战绩({claimed + 1})')
+            claimed += 1
+            self.close_record_popup()
+        for _ in range(3):
+            if self.on_coop_page():
+                break
+            self.click_rel(RECORD_BACK_POINT[0], RECORD_BACK_POINT[1], after_sleep=0.7, name='战绩页返回')
+        self.log_info(f'异象战绩：点了 {claimed} 次「领取」')
+        return claimed
+
+    def close_record_popup(self):
+        """领奖后可能弹「获得物品 / 点击空白处继续」，出现就点掉。"""
+        if not self.has_text(contains('点击空白处继续')):
+            return False
+        box = self.find_text(contains('点击空白处继续'))
+        if box is not None:
+            self.click(box, after_sleep=0.4, name='关奖励弹窗')
+        else:
+            self.click_rel(0.50, 0.90, after_sleep=0.4, name='关奖励弹窗(点空白)')
+        return True
+
+    def claim_abyss_pass(self):
+        """退回「超异象狂潮」页 →「异象通行证」→ 两个页签各点「一键领取」。"""
+        for _ in range(4):
+            if self.has_text(contains('异象通行证')):
+                break
+            self.click_rel(RECORD_BACK_POINT[0], RECORD_BACK_POINT[1], after_sleep=0.8, name='退回活动页')
+        if not self.has_text(contains('异象通行证')):
+            raise CannotFindException('没退到「超异象狂潮」页，读不到「异象通行证」入口')
+        self.click_rel(PASS_ENTRY_POINT[0], PASS_ENTRY_POINT[1], after_sleep=1.0, name='异象通行证')
+        if not self.wait_screen(('一键领取', '讨伐奖励', '讨伐任务'), time_out=8):
+            raise CannotFindException('点了「异象通行证」没进通行证页')
+        total = 0
+        for tab, point in (('讨伐任务', PASS_TAB_TASK), ('讨伐奖励', PASS_TAB_REWARD)):
+            self.click_rel(point[0], point[1], after_sleep=0.6, name=f'通行证页签 {tab}')
+            hits = 0
+            for index in range(PASS_CLAIM_TRIES):
+                if self.stop_requested():
+                    raise TaskDisabledException()
+                box = self.find_text(contains('一键领取'))
+                if box is None:
+                    break
+                self.click(box, after_sleep=0.7, name=f'{tab} 一键领取({index + 1})')
+                hits += 1
+                total += 1
+                self.close_record_popup()
+            self.log_info(f'{tab}：点了 {hits} 次「一键领取」')
+        for _ in range(3):
+            if self.has_text(contains('异象通行证')) and not self.has_text(contains('一键领取')):
+                break
+            self.click_rel(RECORD_BACK_POINT[0], RECORD_BACK_POINT[1], after_sleep=0.8, name='通行证页返回')
+        return total
+
+    def claim_after_battle(self, dungeon, tab):
+        """协战达标后领奖：先战绩、再异象通行证。任一步走不通只告警，不影响已经打完的次数。"""
+        if not self.on_coop_page():
+            try:
+                self.enter_dungeon(dungeon, tab)
+            except CannotFindException as error:
+                self.log_warning(f'领奖前没回到协战页：{error}（这次不领了）')
+                return 0
+        claimed = 0
+        try:
+            claimed += self.claim_battle_records()
+        except CannotFindException as error:
+            self.log_warning(f'领异象战绩没走完：{error}（接着试通行证）')
+        try:
+            claimed += self.claim_abyss_pass()
+        except CannotFindException as error:
+            self.log_warning(f'领异象通行证没走完：{error}')
+        self.log_info(f'收工领奖：合计点了 {claimed} 次领取')
+        return claimed
 
     def do_run(self):
         dungeon = str(self.config.get(CONF_DUNGEON, '超异象狂潮')).strip()
@@ -351,6 +458,8 @@ class DungeonTask(EtheriaOneTimeTask, BaseEtheriaTask):
                 continue
 
         self.log_info(f'任务结束：完成 {finished}/{rounds} 场')
+        if self.config.get(CONF_CLAIM_AFTER, True):
+            self.claim_after_battle(dungeon, tab)
         self.go_to_main()
 
     # ---------------- 战后战绩 ----------------
@@ -555,12 +664,12 @@ class DungeonTask(EtheriaOneTimeTask, BaseEtheriaTask):
         """左边「抑制剂」数量为 0 时改点右边的「海德拉晶钻」。
 
         用户 2026-12-06 17:08 口径：「如果左边的道具数量为0，就点右边的道具。」
-        数量文本形如「1/0」（拥有/需要）：取 / 前那个数；读不到或为 0 都按「没有抑制剂」处理，
+        数量文本形如「1/0」：取 / 后面那个数（用户 2026-12-06 17:19 明确「是取 / 后面的数字」）；读不到或为 0 都按「没有抑制剂」处理，
         改点右边图标并用提问行是否出现「晶钻」做回执——回执照不上只告警，不打断。
         """
         owned = None
         for box in self.ocr(box=self.box_of_screen(*REFILL_ITEM_COUNT_AREA)) or []:
-            found = re.match(r'\s*(\d+)', getattr(box, 'name', '') or '')
+            found = re.search(r'/\s*(\d+)', getattr(box, 'name', '') or '')
             if found:
                 owned = int(found.group(1))
                 break
