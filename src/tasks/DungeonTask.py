@@ -132,6 +132,7 @@ PRESET_DRAG_Y_BOTTOM = 0.88
 PRESET_DRAG_Y_TOP = 0.28
 PRESET_DRAG_DURATION = 0.8
 PRESET_MAX_PAGES = 6
+PRESET_USE_MAX_DY = 0.30  # 「使用」与预设名字的纵向距离上限（屏高比例），配对用
 
 # 右上角体力读数（GameUI 右上角「X/100」）。实测同一区域还有「异常值」一类数字，
 # 所以只在协战页读，并且每次读到的值都写日志，便于对照。
@@ -1340,8 +1341,27 @@ class DungeonTask(EtheriaOneTimeTask, BaseEtheriaTask):
         after = '|'.join(b.name or '' for b in self.preset_boxes())
         return after != before
 
+    def _use_button_for(self, name_box):
+        """给一个预设名字框配它自己的「使用」按钮：优先名字下方最近的，其次上方最近的。"""
+        limit = PRESET_USE_MAX_DY * self.height
+        buttons = list(self.ocr(match=exact('使用')) or [])
+        below = [b for b in buttons if 0 <= b.y - name_box.y <= limit]
+        if below:
+            return min(below, key=lambda b: b.y)
+        above = [b for b in buttons if -limit <= b.y - name_box.y < 0]
+        if above:
+            return max(above, key=lambda b: b.y)
+        return None
+
     def find_preset(self, chars):
-        """在可滚动的预设列表里找属性字集合等于 chars 的预设，返回 (名字框, 使用框)。"""
+        """在可滚动的预设列表里找属性字集合等于 chars 的预设，返回 (名字框, 使用框)。
+
+        用户反馈（2026-12-06 15:32「这一次 boss 是水草暗，但在预设队伍翻完了也没有选」）：
+        旧实现只在「名字下方 10~150px」这条死区里找「使用」，按钮不在窗口里就只打一行
+        日志、接着往后翻页走掉，翻完一遍也不回来——名字明明看见了却没选中。
+        现在：①按「名字下方最近的，其次上方最近的」配对按钮；②配不到就先点一下这个名字
+        把卡片选中、重读一次再配；③这一屏绝不空手离开，配不到才告警继续翻。
+        """
         for _ in range(PRESET_MAX_PAGES):  # 先归位到顶部
             if not self.scroll_presets(-1):
                 break
@@ -1355,11 +1375,24 @@ class DungeonTask(EtheriaOneTimeTask, BaseEtheriaTask):
                     target = box
                     break
             if target is not None:
-                buttons = [b for b in (self.ocr(match=exact('使用')) or [])
-                           if target.y - 10 <= b.y <= target.y + 150]
-                if buttons:
-                    return target, min(buttons, key=lambda b: b.y)
-                self.log_info(f'第 {page + 1} 屏找到预设「{target.name}」，但没找到它的「使用」按钮')
+                button = self._use_button_for(target)
+                if button is None:
+                    self.log_info(f'第 {page + 1} 屏看到预设「{target.name}」（y={int(target.y)}），'
+                                  f'没配到它的「使用」，先点一下这个名字把它选中')
+                    self.click(target, after_sleep=0.4, name=f'选中预设 {target.name}')
+                    again = None
+                    for box in self.preset_boxes():
+                        if {c for c in (box.name or '') if c in ATTR_CHARS} == chars:
+                            again = box
+                            break
+                    target = again or target
+                    button = self._use_button_for(target)
+                if button is not None:
+                    self.log_info(f'第 {page + 1} 屏：预设「{target.name}」y={int(target.y)}，'
+                                  f'配到「使用」y={int(button.y)}')
+                    return target, button
+                self.log_warning(f'第 {page + 1} 屏预设「{target.name}」选中了也没出现「使用」按钮，'
+                                 f'这一屏先跳过（{page + 1}/{PRESET_MAX_PAGES}）')
             if not self.scroll_presets(1):
                 break
         return None, None
@@ -1447,8 +1480,13 @@ class DungeonTask(EtheriaOneTimeTask, BaseEtheriaTask):
             self.ensure_preset_alive('没找到匹配的预设')
             self.dump_texts('没找到匹配的预设，当前屏幕文本')
             raise CannotFindException(f'预设列表里没有属性为 {sorted(chars)} 的预设')
-        self.click(button, after_sleep=0.8, name=f'使用预设 {target.name}')
+        use_x = int(button.x + button.width / 2)
+        use_y = int(button.y + button.height / 2)
+        self.click(use_x, use_y, after_sleep=0.8, name=f'使用预设 {target.name}')
         self.current_preset = (target.name or '').strip()
+        if self.has_text(exact('使用')):  # 浮层还在 = 这一下没生效，同点再点一次
+            self.log_info(f'点了「使用预设 {self.current_preset}」浮层还没关，同点再点一次')
+            self.click(use_x, use_y, after_sleep=0.8, name=f'再点一次使用预设 {self.current_preset}')
         self.ensure_preset_alive('点完「使用」')
         # 可能弹「该预设中的配装已被其他角色装备，是否继续使用？」→ 点确定
         self.confirm_preset_popup()
