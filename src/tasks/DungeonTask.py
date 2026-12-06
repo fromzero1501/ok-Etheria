@@ -1557,7 +1557,6 @@ class DungeonTask(EtheriaOneTimeTask, BaseEtheriaTask):
         """编队页右侧那个只有图标的「预设」按钮，点开才出现预设列表。"""
         self.click_rel(PRESET_ICON_X, PRESET_ICON_Y, after_sleep=0.45, name='预设图标')
 
-
     def wait_preset_ready(self, time_out=PRESET_READY_WAIT):
         """等左侧预设面板真的画出来，返回这一帧读到的预设卡（空表 = 没出来）。
 
@@ -1567,6 +1566,11 @@ class DungeonTask(EtheriaOneTimeTask, BaseEtheriaTask):
         """
         deadline = time.time() + time_out
         while time.time() < deadline:
+            # 先用窄带判面板在不在（约 0.12 秒），别拿整屏 OCR 去试探——
+            # 面板滑入的那 1.5~2 秒里整屏读一次 0.6 秒，白烧两三遍。
+            if not self.preset_panel_open():
+                self.sleep(PRESET_READY_POLL)
+                continue
             boxes = self.preset_boxes()
             if boxes:
                 return boxes
@@ -1585,26 +1589,35 @@ class DungeonTask(EtheriaOneTimeTask, BaseEtheriaTask):
     def preset_panel_open(self):
         """左侧预设栏还在不在（读它自己的「使用」按钮，同样只读左栏）。"""
         return bool(self.ocr(box=self.box_of_screen(*PRESET_AREA), match=exact('使用')))
+
     def preset_boxes(self):
         boxes = self.ocr(box=self.box_of_screen(*PRESET_AREA)) or []
         return [b for b in boxes if {c for c in (b.name or '') if c in ATTR_CHARS}]
 
-    def drag_presets(self, direction=1):
-        """在左侧预设栏里拖动：direction=1 往后翻（手指上滑），-1 往前翻。"""
+    def drag_presets(self, direction=1, why='翻页'):
+        """在左侧预设栏里拖动：direction=1 往后翻（手指上滑），-1 往前翻。
+
+        日志必须在动手之前打：拖到一半抛异常也要留下「这次拖了」的证据。
+        """
         if direction > 0:
             y_from, y_to = PRESET_DRAG_Y_BOTTOM, PRESET_DRAG_Y_TOP
         else:
             y_from, y_to = PRESET_DRAG_Y_TOP, PRESET_DRAG_Y_BOTTOM
+        self.log_info(f'拖动预设栏（{why}）：({PRESET_DRAG_X:.2f},{y_from:.2f})→'
+                      f'({PRESET_DRAG_X:.2f},{y_to:.2f})，{PRESET_DRAG_DURATION} 秒')
         self.swipe_relative(PRESET_DRAG_X, y_from, PRESET_DRAG_X, y_to,
                             duration=PRESET_DRAG_DURATION, settle_time=0.3)
-        self.log_info(f'预设栏{"上滑(往后翻)" if direction > 0 else "下滑(往前翻)"}')
 
-    def scroll_presets(self, direction=1, boxes=None):
-        """拖动预设栏；返回预设列表内容是否变化。boxes 传进来就不再多读一次屏。"""
+    def scroll_presets(self, direction=1, boxes=None, why='翻页'):
+        """拖动预设栏；返回预设列表内容是否变化。boxes 传进来就不再多读一次屏。
+
+        why 只进日志：用户 2026-12-07 报「点完预设后编队被往下扯了一下」，
+        日志里必须先留下「谁、什么时候、从哪拖到哪」，才能跟画面帧对上。
+        """
         before_boxes = self.preset_boxes() if boxes is None else boxes
         before = '|'.join(b.name or '' for b in before_boxes)
         try:
-            self.drag_presets(direction)
+            self.drag_presets(direction, why)
         except TaskDisabledException:
             raise
         except Exception as error:
@@ -1658,7 +1671,7 @@ class DungeonTask(EtheriaOneTimeTask, BaseEtheriaTask):
                 button = self._use_button_for(target, boxes)
                 if button is None and not [b for b in boxes if b.y > target.y + 1]:
                     self.log_info(f'预设「{target.name}」是最后一张卡，它的「使用」被下沿挡住了，往下滚一点再看')
-                    if self.scroll_presets(1, boxes):
+                    if self.scroll_presets(1, boxes, why='目标卡是最后一张，往下滚一格看「使用」'):
                         boxes = self.preset_boxes()
                         again = self._match_box(boxes, chars)
                         if again is not None:
@@ -1689,7 +1702,7 @@ class DungeonTask(EtheriaOneTimeTask, BaseEtheriaTask):
                     return target, button
                 self.log_warning(f'第 {page + 1} 屏预设「{target.name}」选中了也没出现「使用」按钮，'
                                  f'这一屏先跳过（{page + 1}/{PRESET_MAX_PAGES}）')
-            if not self.scroll_presets(1, boxes):
+            if not self.scroll_presets(1, boxes, why=f'第 {page + 1} 屏没找到目标预设'):
                 break
             boxes = self.preset_boxes()
         return None, None
