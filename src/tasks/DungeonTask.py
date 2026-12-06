@@ -56,7 +56,6 @@ CONF_CLAIM_AFTER = '结束后领战绩与通行证'
 RECORD_BTN_POINT = (0.416, 0.867)        # 协战页底栏「战绩」（助战 0.333 / 战绩 0.416 / 特化 0.50 / 商店 0.582 / 战报 0.665）
 RECORD_CLAIM_AREA = (0.72, 0.24, 0.90, 0.92)   # 战绩页右侧「领取」那一列
 RECORD_BACK_POINT = (0.069, 0.053)       # 左上返回箭头
-RECORD_STUCK_TRIES = 5                   # 同一个「领取」连点几次都没消掉才停手（不设总上限）
 PASS_ENTRY_POINT = (0.907, 0.326)        # 活动页右侧「异象通行证」
 PASS_TAB_TASK = (0.804, 0.268)           # 通行证页签「讨伐任务」
 PASS_TAB_REWARD = (0.507, 0.266)         # 通行证页签「讨伐奖励」
@@ -276,16 +275,9 @@ class DungeonTask(EtheriaOneTimeTask, BaseEtheriaTask):
             self.click_rel(RECORD_BTN_POINT[0], RECORD_BTN_POINT[1], after_sleep=0.8, name='底栏「战绩」')
             if not self.wait_until(self.on_battle_record_page, time_out=8.0):
                 raise CannotFindException('点了底栏「战绩」没进异象战绩页')
-        # 用户 2026-12-06 17:29 口径：领战绩**不设上限**，一直领到没有红色「领取」按钮为止。
-        # 领掉一条下面的自动上移，所以「还剩下几条」才是判据；位置固定不动，不能拿坐标当进度。
-        # 唯一的安全阀是「点完剩余条数连着几次都没减少」——那不是上限，是它真的没响应。
-        def count_claims():
-            names = self.names_in(RECORD_CLAIM_AREA)
-            return len([n for n in names if n.name.replace(' ', '') == '领取'])
-
+        # 用户 2026-12-06 17:34 口径：不要剩余条数、也不要安全阀——**就一直在那儿点**，
+        # 直到读不到「领取」（四行全灰）或用户停止为止。
         claimed = 0
-        lull = 0
-        left = count_claims()
         while not self.stop_requested():
             box = self.find_text(exact('领取'), RECORD_CLAIM_AREA)
             if box is None:
@@ -293,17 +285,8 @@ class DungeonTask(EtheriaOneTimeTask, BaseEtheriaTask):
             self.click(box, after_sleep=0.6, name=f'领取战绩({claimed + 1})')
             claimed += 1
             self.close_record_popup()
-            now = count_claims()
-            if now >= left:
-                lull += 1
-                if lull >= RECORD_STUCK_TRIES:
-                    self.log_warning(f'点「领取」后剩余条数没减少（还是 {now} 条）连着 {lull} 次，先停手')
-                    break
-            else:
-                lull = 0
-            left = now
             if claimed % 10 == 0:
-                self.log_info(f'异象战绩：已领 {claimed} 次，还剩 {now} 条，继续')
+                self.log_info(f'异象战绩：已领 {claimed} 次，继续点')
         for _ in range(3):
             if self.on_coop_page():
                 break
