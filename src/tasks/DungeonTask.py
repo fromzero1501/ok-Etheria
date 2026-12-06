@@ -120,11 +120,12 @@ NAME_SEPARATORS_RE = re.compile(r'[,，、;；\s]+')
 # boss 被打掉后直接换一个，不再问用户；只留一个内部硬上限防死循环
 MAX_BOSS_MISS = 8
 # 点「挑战」后，游戏可能提示 boss 已经没了（列表没及时刷新）
-BOSS_GONE_RE = re.compile(r'首领已失效|BOSS\s*不存在|异象\s*BOSS')
+BOSS_GONE_RE = re.compile(r'首领已失效|已被击杀|BOSS\s*不存在|异象\s*BOSS'
+                         r'|异象\s*已?\s*不存在|异象[^，。\n]{0,4}不存在|首领[^，。\n]{0,4}不存在')
 
 # 点「挑战」后等编队页：总等待与「先给 4 秒再判是否还停在协战页」的宽限
-LINEUP_WAIT = 22.0
-LINEUP_GRACE = 6.0
+LINEUP_WAIT = 9.0   # 2026-12-06 16:56：boss 没了还等满 22 秒，用户看到「连点 3 次才换」
+LINEUP_GRACE = 2.5  # 点完「挑战」到编队页出现通常 1~2 秒，2.5 秒还没动静就复读确认
 LINEUP_MARKERS = ('快速战斗', '可上阵人数', '选择编队', '助战上阵')
 PRESET_ICON_X = 0.943
 PRESET_ICON_Y = 0.733
@@ -136,6 +137,8 @@ PRESET_MAX_PAGES = 6
 PRESET_USE_MAX_DY = 0.30  # 旧的上限，仅留作参考；现在按「下一张卡的上沿」定边界
 PRESET_SCROLL_SETTLE = 0.30  # 预设栏拖完等一下动画（原来 0.6）
 PRESET_CONFIRM_WAIT = 2.0  # 点「使用」后等确认框的极限（原来死等 4 秒）
+PRESET_READY_WAIT = 6.0    # 点完预设图标等面板真的出来（实测要 1.5~2 秒，原来 0.45 秒就去找卡）
+PRESET_READY_POLL = 0.15
 DOUBLE_AREA = (0.818, 0.772, 0.862, 0.822)   # 「2.5倍强攻」菱形所在小片（相对坐标）
 DOUBLE_POINT = (0.8396, 0.7972)               # 菱形中心，点一下切换
 DOUBLE_RED_RATIO = 0.005                      # 菱形里红勾的像素占比：关=0.0000、开=0.0391
@@ -167,6 +170,11 @@ REFILL_CONFIRM_AREA = (0.38, 0.66, 0.62, 0.80)
 
 # 战后战绩：结算页左上「获得战绩」下面那个数；低于阈值就把 (boss, 阵容) 写进特殊排除
 RESULT_SCORE_AREA = (0.03, 0.27, 0.34, 0.42)
+# 结算页的判据词：用户 2026-12-06 16:56 截图里这一页有「获得战绩 / 异常排除 / 剩余血量 / 异格者提升」，
+# 底部一句「点击空白处返回」。只有「获得战绩」一个词时，动画一闪就判不到，会干等。
+RESULT_MARKERS = ('获得战绩', '异常排除', '点击空白处返回', '剩余血量', '异格者提升')
+# 点空白的候选落点：底部中间最先（那一行就是「点击空白处返回」所在），其次左下、最后旧点
+RESULT_BLANK_POINTS = ((0.50, 0.93), (0.20, 0.93), (0.82, 0.78))
 RESULT_LABEL_RE = re.compile(r'获得战绩\s*(\d{3,6})')
 SCORE_ONLY_RE = re.compile(r'^\s*(\d{3,6})\s*$')
 SCORE_FLOOR_DEFAULT = 16000
@@ -1055,7 +1063,8 @@ class DungeonTask(EtheriaOneTimeTask, BaseEtheriaTask):
             parts.append(f'光标=({point.x},{point.y})')
             under = ctypes.windll.user32.WindowFromPoint(point)
             parts.append(f'光标下=0x{under:X}({win32gui.GetClassName(under)})')
-            parts.append(f'游戏窗口=0x{self._game_hwnd():X}')
+            hwnd = self._game_hwnd()
+            parts.append(f'游戏窗口=0x{hwnd:X}' if hwnd else '游戏窗口=未知（没找到 UnrealWindow）')
         except Exception as error:
             parts.append(f'取现场失败（{error!r}）')
         return ' '.join(parts)
@@ -1375,6 +1384,20 @@ class DungeonTask(EtheriaOneTimeTask, BaseEtheriaTask):
         """编队页右侧那个只有图标的「预设」按钮，点开才出现预设列表。"""
         self.click_rel(PRESET_ICON_X, PRESET_ICON_Y, after_sleep=0.45, name='预设图标')
 
+    def wait_preset_ready(self, time_out=PRESET_READY_WAIT):
+        """等左侧预设面板真的画出来（能读到预设卡片）再往下找。
+
+        用户 2026-12-06 16:56：「点完预设，左侧预设框还没出来就点使用了，导致没点到，
+        又滚动了一下，又点了一次使用」。实测面板要 1.5~2 秒才出，旧代码 0.45 秒就去找卡，
+        读不到就再点一次图标（日志里连点三次 56.8/57.8/58.7），最后一次才成功。
+        """
+        deadline = time.time() + time_out
+        while time.time() < deadline:
+            if self.preset_boxes():
+                return True
+            self.sleep(PRESET_READY_POLL)
+        return False
+
     def preset_boxes(self):
         boxes = self.ocr(box=self.box_of_screen(*PRESET_AREA)) or []
         return [b for b in boxes if {c for c in (b.name or '') if c in ATTR_CHARS}]
@@ -1464,6 +1487,16 @@ class DungeonTask(EtheriaOneTimeTask, BaseEtheriaTask):
                         target = again
                         button = self._use_button_for(target, boxes)
                 if button is not None:
+                    again_boxes = self.preset_boxes()
+                    again = self._match_box(again_boxes, chars)
+                    if again is not None and abs(again.y - target.y) > 12:
+                        self.log_info(f'预设「{target.name}」y={int(target.y)}→{int(again.y)} 还在动'
+                                      f'（面板刚弹出），等 0.25 秒重新配')
+                        self.sleep(0.25)
+                        target = again
+                        button = self._use_button_for(target, again_boxes)
+                        if button is None:
+                            continue
                     self.log_info(f'第 {page + 1} 屏：预设「{target.name}」y={int(target.y)}，'
                                   f'配到「使用」y={int(button.y)}')
                     return target, button
@@ -1574,11 +1607,14 @@ class DungeonTask(EtheriaOneTimeTask, BaseEtheriaTask):
                           f'（{record.get("at", "?")} 套用成功），跳过套用，直接战斗')
             return
         if not self.preset_boxes():
-            for attempt in range(3):
-                self.open_preset_panel()
-                if self.preset_boxes():
-                    break
-            else:
+            self.open_preset_panel()
+            if not self.wait_preset_ready():
+                for attempt in range(2):
+                    self.log_info(f'预设面板没出来，再点一次图标（{attempt + 1}/2）')
+                    self.open_preset_panel()
+                    if self.wait_preset_ready(2.5):
+                        break
+            if not self.preset_boxes():
                 self.ensure_preset_alive('打开预设面板后没看到预设列表')
         self.ensure_preset_alive('准备找预设')
         target, button = self.find_preset(chars)
@@ -1590,7 +1626,7 @@ class DungeonTask(EtheriaOneTimeTask, BaseEtheriaTask):
         use_y = int(button.y + button.height / 2)
         self.click(use_x, use_y, after_sleep=0.5, name=f'使用预设 {target.name}')
         self.current_preset = (target.name or '').strip()
-        if self.has_text(exact('使用')):  # 浮层还在 = 这一下没生效，同点再点一次
+        if self.has_text(exact('使用')) and not self.has_text(contains('是否继续使用')):
             self.log_info(f'点了「使用预设 {self.current_preset}」浮层还没关，同点再点一次')
             self.click(use_x, use_y, after_sleep=0.5, name=f'再点一次使用预设 {self.current_preset}')
         self.ensure_preset_alive('点完「使用」')
@@ -1607,15 +1643,49 @@ class DungeonTask(EtheriaOneTimeTask, BaseEtheriaTask):
             raise CannotFindException('点「战斗」后既没进战斗也没进结算')
 
     def wait_result(self, timeout):
-        if not self.wait_until(lambda: self.has_text(contains('获得战绩')), time_out=timeout):
+        if not self.wait_until(lambda: self.on_result_page(), time_out=timeout):
             raise CannotFindException('等待战斗结算超时')
-        self.sleep(1.0)
+        self.sleep(0.3)
 
-    def back_to_coop_page(self):
-        box = self.find_text(exact('点击空白处返回'))
-        if box:
-            self.click(box, after_sleep=1.5, name='返回')
-        else:
-            self.click_rel(*BLANK_CLICK, after_sleep=1.5, name='点空白返回')
-        if not self.wait_screen(('追查异象', '世界发现'), time_out=20):
-            raise CannotFindException('结算后没有回到协战页')
+    def on_result_page(self, names=None):
+        """是不是还停在结算页（获得战绩 / 异常排除 / 点击空白处返回 任一在）。"""
+        names = self.screen_texts() if names is None else names
+        return any(t in name for t in RESULT_MARKERS for name in names)
+
+    def back_to_coop_page(self, time_out=12.0):
+        """结算页 → 点空白返回协战页。
+
+        用户 2026-12-06 16:56 原话「脚本卡在这个页面了」：旧实现只点一次 `BLANK_CLICK=(0.82,0.78)`
+        （那一枪落在角色立绘上、不生效），然后 `wait_screen(..., time_out=20)` 闷等 20 秒，
+        超时抛异常——日志里 16:54:11 点完空白返回就再也没有下一行。
+        现在：每轮先读一屏判「回到协战页没有」，没回就按 `RESULT_BLANK_POINTS` 轮换落点再点，
+        有「点击空白处返回」这几个字就直接点那行字；都不行最后按一下 ESC。
+        """
+        deadline = time.time() + time_out
+        tries = 0
+        while time.time() < deadline:
+            self.invalidate_ocr()
+            names = self.screen_texts()
+            if any(('追查异象' in n) or ('世界发现' in n) for n in names):
+                return
+            box = self.find_text(contains('点击空白处返回'))
+            if box is not None:
+                tries += 1
+                self.click(box, after_sleep=0.45, name=f'点「点击空白处返回」({tries})')
+            else:
+                point = RESULT_BLANK_POINTS[tries % len(RESULT_BLANK_POINTS)]
+                tries += 1
+                self.click_rel(point[0], point[1], after_sleep=0.45,
+                               name=f'点空白返回({tries}，{point[0]:.2f},{point[1]:.2f})')
+            self.sleep(0.2)
+        # 用户 2026-12-06 17:03：「结算页面比较卡，点一次可能没反应，需要连续点击，
+        # 直到它返回到协战页面。」→ 超时前那一轮可能正好落在动画里，再补三下、每下换落点。
+        for extra in range(3):
+            self.click_rel(*RESULT_BLANK_POINTS[extra % len(RESULT_BLANK_POINTS)],
+                           after_sleep=0.3, name=f'结算页补点({extra + 1}/3)')
+            if self.wait_screen(('追查异象', '世界发现'), time_out=1.5):
+                return
+        self.send_key('esc')
+        if self.wait_screen(('追查异象', '世界发现'), time_out=3):
+            return
+        raise CannotFindException('结算后没有回到协战页')
