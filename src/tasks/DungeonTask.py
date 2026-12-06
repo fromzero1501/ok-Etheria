@@ -1249,6 +1249,7 @@ class DungeonTask(EtheriaOneTimeTask, BaseEtheriaTask):
         mouse = Controller()
         old = mouse.position
         try:
+            self.clear_pressed()  # 光标要跳了，先确保没有残留的按下态（否则这一跳就是拖拽）
             mouse.position = (screen_x, screen_y)
             self.sleep(0.08)
             # 一次滚 N 格 = 连发 N 个单格事件（游戏只认单刻度；一次塞一个大 delta 会被吞）
@@ -1611,6 +1612,7 @@ class DungeonTask(EtheriaOneTimeTask, BaseEtheriaTask):
             y_from, y_to = PRESET_DRAG_Y_TOP, PRESET_DRAG_Y_BOTTOM
         self.log_info(f'拖动预设栏（{why}）：({PRESET_DRAG_X:.2f},{y_from:.2f})→'
                       f'({PRESET_DRAG_X:.2f},{y_to:.2f})，{PRESET_DRAG_DURATION} 秒')
+        self.clear_pressed()  # 自己这一拖之前，先把上一枪可能残留的按下态清掉
         self.swipe_relative(PRESET_DRAG_X, y_from, PRESET_DRAG_X, y_to,
                             duration=PRESET_DRAG_DURATION, settle_time=0.3)
 

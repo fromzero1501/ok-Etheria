@@ -9,7 +9,7 @@ import time
 
 import numpy as np
 
-from ok import CannotFindException
+from ok import CannotFindException, TaskDisabledException
 from ok.task.task import BaseTask
 
 # ---------------- 兜底原语用到的阈值（参考 YES-BD2 screen_unchanged.py / claim_page.py） ----------------
@@ -187,6 +187,10 @@ class BaseEtheriaTask(BaseTask):
     # 点完最多等这么久，剩下的时间交给判据（wait_screen / require_page）去等；
     # 原来各处固定 1.5–1.8 秒的 after_sleep，正是「每一步差不多两秒」的主因。
     CLICK_SETTLE_MAX = 0.4
+    # 人速间隔（项目硬规则：按采样写脚本必须沿用采样的点击间隔，见 AGENTS.md「点击节奏必须沿用采样」）。
+    # 口径 = max(0.30, min(1.20, 采样相邻点击间隔 P25))；没有采样时用 0.6 s 兜底并在日志里说明。
+    # 当前 0.4 s 来自 2026-12-04 竞技场采样（P25≈0.4 s）；拿到新采样就只改这一个常量。
+    HUMAN_CLICK_GAP = 0.4
 
     def release_stuck_button(self):
         """补发一次抬起消息，复位可能粘住的按下态；拿不到交互后端就静默跳过。"""
@@ -213,7 +217,11 @@ class BaseEtheriaTask(BaseTask):
 
     def click(self, x=-1, y=-1, move_back=False, name=None, interval=-1, move=True,
               down_time=None, after_sleep=0, key='left', hcenter=False, vcenter=False):
-        """所有点击的唯一入口：先复位按下态，再按较长的按下时长点，点完不再长等。"""
+        """所有点击的唯一入口：先留人速间隔，再复位按下态，然后用较长的按下时长点。"""
+        # 「识别到就立刻点」是卡死的主要来源之一（浮层滑入、列表入场时读到的是动画中间帧），
+        # 所以每次点击前先停 HUMAN_CLICK_GAP（口径见 AGENTS.md 的采样规则）。
+        if self.HUMAN_CLICK_GAP > 0:
+            self.sleep(self.HUMAN_CLICK_GAP)
         self.release_stuck_button()
         if not down_time or down_time < self.CLICK_DOWN_TIME:
             down_time = self.CLICK_DOWN_TIME      # 框架 click_relative 会显式传 0.02，这里抬到下限
@@ -305,17 +313,23 @@ class BaseEtheriaTask(BaseTask):
         """等战斗界面出现；期间弹出战前确认框就点掉，不额外加固定等待。
 
         每轮只做一次 OCR，用同一份文本同时判「已进战斗」和「弹了确认框」。
+
+        顺序不能反：战前确认框是模态的，弹出来时它后面的界面文字照样 OCR 得到。
+        先判「已进战斗」时，只要 hints 里有一个词在弹窗背景下同样可见（例如战斗准备页
+        左上角就带「波次 1/1」），就会当场 return True 把弹窗晾在那里，后面全线卡死
+        （S39）。所以先看弹窗，确认框优先吃掉。
         """
         hint = re.compile('|'.join(re.escape(t) for t in texts))
         popup = re.compile('|'.join(re.escape(t) for t in BATTLE_POPUP_TEXTS))
         deadline = time.time() + time_out
         while time.time() < deadline:
             names = self.ocr_texts(area)
-            if any(hint.search(name) for name in names):
-                return True
             if any(popup.search(name) for name in names):
+                self.log_info('弹出战前确认（源器/智壳空位），点「确定」')
                 self.click_popup_confirm('战前确认')
                 continue
+            if any(hint.search(name) for name in names):
+                return True
             self.sleep(0.8)
         return False
 
@@ -479,6 +493,25 @@ class BaseEtheriaTask(BaseTask):
         self.log_info(f'物理拖拽 ({x1:.3f},{y1:.3f})→({x2:.3f},{y2:.3f})，'
                       f'{duration:.2f}s / {steps} 步 / {abs(total_x)}px')
 
+    def clear_pressed(self):
+        """补一次真实抬起。
+
+        合成点击（PostMessage）的 UP 一旦被窗口吞掉，游戏就以为鼠标还按着，
+        之后光标只要一跳，Slate 就当成「按住 + 位移」把列表拖走——用户
+        2026-12-07 报「点完预设编队被往下扯了一下」就是这一类。
+        任何要移动真实光标的地方都先调它，正常情况下这是一次空操作。
+        """
+        try:
+            from pynput.mouse import Button, Controller
+        except Exception as error:
+            raise RuntimeError(f'pynput 不可用：{error!r}')
+        try:
+            Controller().release(Button.left)
+        except TaskDisabledException:
+            raise
+        except Exception as error:
+            self.log_info(f'补抬键失败（{error!r}）')
+
     def tap_real(self, rel_x, rel_y, after_sleep=0.8, name=None):
         """物理点击：激活窗口 → 真实鼠标按下/抬起。
 
@@ -496,7 +529,7 @@ class BaseEtheriaTask(BaseTask):
         try:
             # 先补一次真实抬起：后台点击在窗口失焦时可能只被收下 DOWN、UP 丢了，
             # 光标随后一跳就被游戏当成「按住 + 位移」拖一下列表（2026-12-06 实测）。
-            mouse.release(Button.left)
+            self.clear_pressed()
             self.sleep(0.12)
             mouse.position = (x, y)
             self.sleep(0.12)
@@ -516,6 +549,78 @@ class BaseEtheriaTask(BaseTask):
         """按 OCR 框中心的物理点击。"""
         return self.tap_real(box.x / float(self.width), box.y / float(self.height),
                              after_sleep=after_sleep, name=name)
+
+    # ---------------- 前台真实键盘 ----------------
+    # send_key() 走的是 PostMessage（WM_KEYDOWN/UP）：窗口失焦或走消息路径时 UE 的输入系统读不到，
+    # 采样里的 W / F / Tab 全是真实键盘。所以键盘也用 pynput（SendInput），与 tap_real / drag_real_line 同源。
+
+    @staticmethod
+    def parse_key(key):
+        """'w' / 'f' / 'tab' / 'esc' → pynput 认得的样子（单字符原样，其余查 Key 表）。"""
+        from pynput import keyboard
+        if not isinstance(key, str):
+            return key
+        name = key.strip().lower()
+        if len(name) == 1:
+            return name
+        alias = {'escape': 'esc', 'return': 'enter'}
+        name = alias.get(name, name)
+        try:
+            return keyboard.Key[name]
+        except KeyError:
+            return name
+
+    def key_down_real(self, key, name=None):
+        """按住不放（要配合 key_up_real；长按走路就是它）。"""
+        try:
+            from pynput.keyboard import Controller
+        except Exception as error:
+            raise RuntimeError(f'pynput 不可用：{error!r}')
+        self.activate_game()
+        controller = Controller()
+        controller.press(self.parse_key(key))
+        self.log_info(f'真实按键按下 {name or key}')
+
+    def key_up_real(self, key, after_sleep=0.0, name=None):
+        """抬起按键；抬起必须配对执行，否则角色会一直朝着走。"""
+        try:
+            from pynput.keyboard import Controller
+        except Exception as error:
+            raise RuntimeError(f'pynput 不可用：{error!r}')
+        controller = Controller()
+        controller.release(self.parse_key(key))
+        self.log_info(f'真实按键抬起 {name or key}')
+        if after_sleep:
+            self.sleep(after_sleep)
+
+    def key_real(self, key, down_time=0.06, after_sleep=0.0, name=None):
+        """前台真实键盘：短按一次（按下 → 保持 down_time → 抬起）。"""
+        self.key_down_real(key, name=name)
+        self.sleep(max(0.02, float(down_time)))
+        self.key_up_real(key, after_sleep=after_sleep, name=name)
+
+    def hold_key_until(self, key, check, time_out=15.0, poll=0.25, name=None):
+        """按住 key 一直走，直到 check() 成立；无论成败都抬键。
+
+        「识别到就停」比「按固定秒数」可靠：同一段路每次走的距离并不一致。
+        超时也抬键，交给调用方判失败——绝不把键留在按下状态（角色会一直往墙上撞）。
+        """
+        deadline = time.time() + max(1.0, float(time_out))
+        hit = False
+        self.key_down_real(key, name=name)
+        try:
+            while time.time() < deadline:
+                if self.stop_requested():
+                    break
+                if check():
+                    hit = True
+                    break
+                self.sleep(poll)
+        finally:
+            self.key_up_real(key, name=name)
+        self.log_info(f'长按 {name or key} {"等到判据" if hit else "超时收手"}'
+                      f'（上限 {time_out:.1f}s）')
+        return hit
 
     def go_to_main(self, time_out=45):
         """把界面拉回主城：已主城直接返回；否则关弹窗、ESC 兜底。"""

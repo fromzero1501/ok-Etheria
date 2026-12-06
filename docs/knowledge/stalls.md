@@ -125,6 +125,24 @@
 拖拽一项如实记：用户说是「拽着编队往下扯了一下」，但录屏两帧面板位置一致、日志全程无 `拖动预设栏` 记录；
 `drag_presets()` 只在「目标卡是最后一张 / 本屏没找到目标预设」时才执行，本轮目标在第 1 屏，未触发。
 
+**补充记录（2026-12-07 01:32，用户追问「这不就下拽了吗」之后补记）**：
+- 用户贴了录屏在 `00:00:22` 的一帧：配装冲突弹窗开着，光标（抓取形）停在「纯暗」的卡上（约屏幕 (240,590)），
+  据此认为编队被下拽过。
+- 把这段 25 秒录屏按 2 fps 抽 50 帧，对左栏（像素 x 60–450 / y 150–700）逐对做垂直互相关：
+  **3.5–22.5 秒 dy 全为 0、相关系数 1.000**（面板内容一个像素没动），只有 2.0–3.0 秒出现过一次 ±24 px 抖动，
+  对应面板入场那一段。脚本 `cache\_measure_video_shift.py`。
+- 那一帧对应 01:14:47.2；日志在 01:14:31.9（点「战斗」）之后到 01:14:48.8（判失败）之间**没有任何点击/滚轮/拖拽记录**。
+- 但「下拽」确实存在一条能由本脚本造成的通道：框架合成点击（PostMessage）的 UP 一旦被窗口吞掉，
+  游戏就保持「按住」，此后**任何一次真实光标跳动**都会被 Slate 当成拖拽。此前只有 `tap_real()` 补过一次抬键，
+  `wheel_real()` 定位光标前、`drag_presets()` 起手前都没有。
+- 处置（`src\tasks\BaseEtheriaTask.py`、`src\tasks\DungeonTask.py`，备份 `.bak_release_20261207`）：
+  新增 `clear_pressed()`（真实抬一次左键；失败只记日志，收到停止信号仍穿出），
+  在 `tap_real()` / `wheel_real()` / `drag_presets()` 三处移动光标之前调用；
+  `BaseEtheriaTask` 补 `from ok import CannotFindException, TaskDisabledException`。
+- 复检：`cache\_probe_release.py` **8/8 PASS**（三处调用顺序 + 正常/失败/停止三种行为）；
+  回归 `_probe_popup_frame`、`_probe_preset_speed`、`_probe_preset_pair`、`_probe_sweep 25/25`、
+  `_probe_scroll_wheel`、`_probe_preset_real_frame`、`_probe_stuck` 全 PASS；`py_compile OK`；**真机待验**。
+
 **教训**：判定「弹窗还没出现」之前必须现抓一帧——框架缓存帧是「上一次点击结束那一刻」的画面，
 在纯轮询循环里它永远不更新；等待上限要按实测延迟给余量（2.5 秒的弹窗给 2 秒就是必错），
 但余量不是死等，仍以判据为准。
@@ -1595,3 +1613,4 @@ G 前台失败告警但仍滚）；`py_compile` OK。**真机未跑**（应用�
   增加一个项目规则：在根据我的采样写脚本的时候，要加上我的点击间隔，不能识别到就直接点击。」
 - **2026-12-06 23:45 新增 S51**「第1天奖励整页被跳过、领奖一天要等 7 秒」：`EncounterTask` 的 `open_panel()` 等页签行入场、`find_tab()` 重试、新增 `dotted_days()` 按页签蓝点选天，并把领取/弹窗判据收窄到 `CLAIM_COL`/`POPUP_AREA`、固定等待换成采样 `STEP_WAIT=0.61`。速查表 +1 行、目录四章区间改「S9–S13、S15–S51」。已修待验。
 - **2026-12-07 01:22 新增 S54「点『使用』后漏判配装冲突弹窗，点『战斗』被挡」**：根因是 `confirm_preset_popup_fast()` 轮询读框架缓存帧（`TaskExecutor.frame()` 只在 `_frame is None` 时重抓），加上 `PRESET_CONFIRM_WAIT` 只有 2 秒而弹窗实测晚 2.5 秒；处置为两处判据先 `next_frame()`、点「战斗」前兜底点掉弹窗、上限改 4 秒。`cache/_probe_popup_frame.py` 9 条含反向验证，真机待验。速查表 +1 行、目录区间改「S9–S13、S15–S54」。
+- **2026-12-07 01:32 S54 补充记录**：用户指出录屏 22 秒那一帧像被下拽；逐帧互相关证明面板 3.5–22.5 秒零位移，但补上了「合成点击 UP 被吞 → 之后光标一跳就是拖拽」这条真实通道——新增 `clear_pressed()`，在 `tap_real` / `wheel_real` / `drag_presets` 三处移动光标前补一次真实抬键；`cache/_probe_release.py` 8/8，真机待验。
