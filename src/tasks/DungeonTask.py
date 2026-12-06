@@ -149,6 +149,8 @@ PRESET_SCROLL_SETTLE = 0.30  # 预设栏拖完等一下动画（原来 0.6）
 PRESET_CONFIRM_WAIT = 2.0  # 点「使用」后等确认框的极限（原来死等 4 秒）
 PRESET_READY_WAIT = 6.0    # 点完预设图标等面板真的出来（实测要 1.5~2 秒，原来 0.45 秒就去找卡）
 PRESET_READY_POLL = 0.15
+PRESET_POPUP_AREA = (0.28, 0.44, 0.72, 0.55)   # 配装冲突弹窗的问题那一行（真帧实测）
+START_BATTLE_SETTLE = 0.30    # 点「战斗」后不等固定时长，交给 wait_battle_start 轮询
 DOUBLE_AREA = (0.818, 0.772, 0.862, 0.822)   # 「2.5倍强攻」菱形所在小片（相对坐标）
 DOUBLE_POINT = (0.8396, 0.7972)               # 菱形中心，点一下切换
 DOUBLE_RED_RATIO = 0.005                      # 菱形里红勾的像素占比：关=0.0000、开=0.0391
@@ -1555,20 +1557,34 @@ class DungeonTask(EtheriaOneTimeTask, BaseEtheriaTask):
         """编队页右侧那个只有图标的「预设」按钮，点开才出现预设列表。"""
         self.click_rel(PRESET_ICON_X, PRESET_ICON_Y, after_sleep=0.45, name='预设图标')
 
+
     def wait_preset_ready(self, time_out=PRESET_READY_WAIT):
-        """等左侧预设面板真的画出来（能读到预设卡片）再往下找。
+        """等左侧预设面板真的画出来，返回这一帧读到的预设卡（空表 = 没出来）。
 
         用户 2026-12-06 16:56：「点完预设，左侧预设框还没出来就点使用了，导致没点到，
-        又滚动了一下，又点了一次使用」。实测面板要 1.5~2 秒才出，旧代码 0.45 秒就去找卡，
-        读不到就再点一次图标（日志里连点三次 56.8/57.8/58.7），最后一次才成功。
+        又滚动了一下，又点了一次使用」。实测面板要 1.5~2 秒才出，旧代码 0.45 秒就去找卡。
+        现在顺手把这一帧的卡直接交给 find_preset，省一次面板 OCR。
         """
         deadline = time.time() + time_out
         while time.time() < deadline:
-            if self.preset_boxes():
-                return True
+            boxes = self.preset_boxes()
+            if boxes:
+                return boxes
             self.sleep(PRESET_READY_POLL)
-        return False
+        return []
 
+    def preset_popup_open(self):
+        """中央那句「该预设中的配装已被其他角色装备，是否继续使用」在不在。
+
+        只读中间一小条（真帧：问题行 x 0.312–0.680 / y 0.471–0.501），
+        整屏 OCR 约 0.6 秒，这一条约 0.12 秒。
+        """
+        return bool(self.ocr(box=self.box_of_screen(*PRESET_POPUP_AREA),
+                             match=contains('是否继续使用')))
+
+    def preset_panel_open(self):
+        """左侧预设栏还在不在（读它自己的「使用」按钮，同样只读左栏）。"""
+        return bool(self.ocr(box=self.box_of_screen(*PRESET_AREA), match=exact('使用')))
     def preset_boxes(self):
         boxes = self.ocr(box=self.box_of_screen(*PRESET_AREA)) or []
         return [b for b in boxes if {c for c in (b.name or '') if c in ATTR_CHARS}]
@@ -1624,7 +1640,7 @@ class DungeonTask(EtheriaOneTimeTask, BaseEtheriaTask):
                 return box
         return None
 
-    def find_preset(self, chars):
+    def find_preset(self, chars, boxes=None):
         """在可滚动的预设列表里找属性字集合等于 chars 的预设，返回 (名字框, 使用框)。
 
         速度（2026-12-06 16:44 用户「点预设，找预设配对，再使用这一套流程要快」）：
@@ -1632,7 +1648,7 @@ class DungeonTask(EtheriaOneTimeTask, BaseEtheriaTask):
         配对（同日真帧）：只认同一张卡里的「使用」；最后一张卡的按钮被下沿切掉时下滚一格再看，
         绝不借上一张卡的按钮——借到了就会套错阵容。
         """
-        boxes = self.preset_boxes()
+        boxes = self.preset_boxes() if boxes is None else boxes
         for page in range(PRESET_MAX_PAGES):
             if not boxes:
                 self.ensure_preset_alive(f'第 {page + 1} 屏没读到预设')
@@ -1729,87 +1745,90 @@ class DungeonTask(EtheriaOneTimeTask, BaseEtheriaTask):
             self.log_warning(f'{where}：已经回到 boss 选择页（boss 被杀掉或配对超时），放弃这次套用')
             raise BossInterrupted(f'选预设时被打断了：{where} 时已回到 boss 选择页')
 
-    def confirm_preset_popup_fast(self, time_out=PRESET_CONFIRM_WAIT):
-        """点完「使用」的确认框：出来就点，没出来就尽快放行。
 
-        旧的 confirm_popup 用 wait_until 死等 POPUP_WAIT=4 秒，日志里能看到
-        「使用 → 没出现配装冲突确认弹窗」之间整整 5 秒；而实战里它只影响是否点「确定」，
-        不值得为它停 4 秒（用户 2026-12-06 16:44 要求这套流程要快）。
+    def confirm_preset_popup_fast(self, time_out=PRESET_CONFIRM_WAIT):
+        """点完「使用」之后：弹「是否继续使用」就点确定，面板自己关掉就放行。
+
+        真帧（采样 20261206_234912，点「使用」在 23:50:16.067）：问题框在 0.25 秒内就出来，
+        所以判据只读中间那一条，出来就点；面板关掉且没弹窗则不点任何东西。
+        旧实现有两个毛病：①点完 0.5 秒又用整屏 OCR 判「使用」还在，于是同点补一枪
+        （补的那一枪可能落在别的卡上）；②每轮整屏 OCR 约 0.6 秒，实际要 2~3 轮。
         """
         start = time.time()
-        clicked = False
         while True:
-            self.invalidate_ocr()
-            names = [getattr(b, 'name', '') or '' for b in (self._screen_boxes() or [])]
-            popup = any('是否继续使用' in n or '已被其他角色装备' in n for n in names)
-            if popup:
+            if self.preset_popup_open():
                 self.click_popup_confirm('配装冲突确认')
                 self.log_info('点了配装冲突弹窗的「确定」')
                 return True
             elapsed = time.time() - start
-            if elapsed >= time_out:
-                self.log_info('没出现「配装冲突确认」弹窗，继续')
+            if not self.preset_panel_open():
+                # 面板自己关了、也没有弹窗：就是没弹。顺便确认一下没被打断
+                if self.back_on_coop_page():
+                    raise BossInterrupted('点完「使用」已经回到 boss 选择页（boss 被杀掉或配对超时）')
                 return False
-            if elapsed >= 0.35 and not any(n.strip() == '使用' for n in names):
-                return False  # 编队浮层已经关掉、也没有弹窗，就是没弹
+            if elapsed >= time_out:
+                self.log_info(f'等了 {time_out:.1f} 秒：既没弹窗，预设栏也没关，按没弹窗继续')
+                return False
             self.sleep(0.12)
 
     def wait_preset_popup_gone(self, time_out=3.0):
-        """「是否继续使用？」弹窗消失才算套用生效——不信点击返回值，信屏幕。"""
+        """「是否继续使用？」弹窗消失才算套用生效——不信点击返回值，信屏幕（只读中间那一条）。"""
         deadline = time.time() + time_out
         retried = False
         while time.time() < deadline:
-            if not self.has_text(contains('是否继续使用')):
+            if not self.preset_popup_open():
                 if self.back_on_coop_page():
                     raise BossInterrupted('关弹窗时已经回到 boss 选择页')
                 return True
             if not retried:
                 retried = True
                 self.click_popup_confirm('配装冲突确认(补点)')
-            self.sleep(0.15)
+            self.sleep(0.12)
         return False
 
     def apply_preset(self, chars):
-        """套用属性匹配的预设；本次执行里同一副阵容已经确认套好，就直接跳过这一步。"""
+        """套用属性匹配的预设；本次执行里同一副阵容已经确认套好，就直接跳过这一步。
+
+        速度（2026-12-07）：点「使用」不再先等 0.5 秒、也不再「同点补一枪」；
+        点完立刻用「中间那条 + 左栏」两小块轮询，弹窗出来就点确定（真帧 0.25 秒就弹）。
+        """
         record = self.preset_team_matched(chars)
         if record:
             self.current_preset = record.get('preset') or ''
             self.log_info(f'本次执行已经套过这副阵容：{self.chars_text(chars)}'
                           f'（{record.get("at", "?")} 套用成功），跳过套用，直接战斗')
             return
-        if not self.preset_boxes():
+        boxes = self.preset_boxes()
+        if not boxes:
             self.open_preset_panel()
-            if not self.wait_preset_ready():
+            boxes = self.wait_preset_ready()
+            if not boxes:
                 for attempt in range(2):
                     self.log_info(f'预设面板没出来，再点一次图标（{attempt + 1}/2）')
                     self.open_preset_panel()
-                    if self.wait_preset_ready(2.5):
+                    boxes = self.wait_preset_ready(2.5)
+                    if boxes:
                         break
-            if not self.preset_boxes():
+            if not boxes:
                 self.ensure_preset_alive('打开预设面板后没看到预设列表')
         self.ensure_preset_alive('准备找预设')
-        target, button = self.find_preset(chars)
+        target, button = self.find_preset(chars, boxes)
         if target is None or button is None:
             self.ensure_preset_alive('没找到匹配的预设')
             self.dump_texts('没找到匹配的预设，当前屏幕文本')
             raise CannotFindException(f'预设列表里没有属性为 {sorted(chars)} 的预设')
         use_x = int(button.x + button.width / 2)
         use_y = int(button.y + button.height / 2)
-        self.click(use_x, use_y, after_sleep=0.5, name=f'使用预设 {target.name}')
         self.current_preset = (target.name or '').strip()
-        if self.has_text(exact('使用')) and not self.has_text(contains('是否继续使用')):
-            self.log_info(f'点了「使用预设 {self.current_preset}」浮层还没关，同点再点一次')
-            self.click(use_x, use_y, after_sleep=0.5, name=f'再点一次使用预设 {self.current_preset}')
-        self.ensure_preset_alive('点完「使用」')
-        # 可能弹「该预设中的配装已被其他角色装备，是否继续使用？」→ 点确定
+        self.click(use_x, use_y, after_sleep=0.0, name=f'使用预设 {self.current_preset}')
+        # 弹窗/面板关闭都是即时反馈，不垫固定 sleep；「确定」由轮询里出现才点
         self.confirm_preset_popup_fast()
         if not self.wait_preset_popup_gone():
             self.log_warning(f'配装冲突弹窗没关掉，预设「{self.current_preset}」没套上，这次不记录')
             raise CannotFindException('点了「使用」但配装冲突弹窗没关掉，阵容没套上')
         self.save_preset_team(chars, self.current_preset)
-
     def start_battle(self):
-        self.click_rel(0.866, 0.872, after_sleep=1.5, name='战斗')
+        self.click_rel(0.866, 0.872, after_sleep=START_BATTLE_SETTLE, name='战斗')
         if not self.wait_battle_start(('波次', '获得战绩'), time_out=15):
             raise CannotFindException('点「战斗」后既没进战斗也没进结算')
 
