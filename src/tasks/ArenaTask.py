@@ -139,7 +139,11 @@ FIGHT_COUNT_AREA = (0.620, 0.004, 1.000, 0.100)
 FIGHT_COUNT_ZERO_TEXT = ('十', 'O', 'o')
 
 # 选对手页左上角的返回是纯图标（无文字），take('返回') 根本找不到出口，必须按坐标点。
-LOBBY_BACK_BTN = (0.035, 0.050)
+# 几何实测（2026-12-07 用户截图 1412×794 放大裁切）：白色圆角按钮 x≈53–135、y≈23–60，
+# 中心 (94,41.5) ≈ rel (0.067,0.053)。**原来的 (0.035,0.050)=(49,39) 落在按钮左侧 4 px 的
+# 空白背景上**，于是三次全点空、每次白等 8 秒（16:40 那次日志实证），领奖也因此整段被跳过。
+LOBBY_BACK_BTN = (0.067, 0.053)
+LOBBY_BACK_WAIT = 4.0
 
 # 浮层「挑战」与对手卡列表都带入场滑动动画；动画中间帧的坐标不是最终落点
 # （实测同一次运行里「挑战」从 x=734 移到 x=476，差 258 px，第一次点空还压在卡片上把人拖了一下）。
@@ -454,14 +458,27 @@ class ArenaTask(EtheriaOneTimeTask, BaseEtheriaTask, PageLayer):
         return value
 
     def back_to_lobby(self):
-        """从选对手页回竞技场大厅；左上返回是纯图标，take('返回') 拿不到出口。"""
+        """从选对手页回竞技场大厅；左上返回是纯图标，take('返回') 拿不到出口。
+
+        第一下走前台物理点击（采样里真人点 (0.0686,0.0550) 能过，合成点击在这个按钮上实测不生效），
+        后面几下交替合成点击；都按不动就补一次 Esc 兜底。每次只等 LOBBY_BACK_WAIT 秒——
+        原来每次等 8 秒，点空三次就是白等 24 秒（用户反馈「在 0 次这里卡好久」）。
+        """
         if self.page_key() == PAGE_ARENA_LOBBY:
             return True
         for attempt in range(1, 4):
-            self.click_rel(*LOBBY_BACK_BTN, after_sleep=0.4, name=f'选对手页返回大厅{attempt}')
-            if self.wait_until(lambda: self.page_key() == PAGE_ARENA_LOBBY, time_out=8):
+            if attempt == 1:
+                self.tap_real(*LOBBY_BACK_BTN, after_sleep=0.3, name=f'选对手页返回大厅{attempt}')
+            else:
+                self.click_rel(*LOBBY_BACK_BTN, after_sleep=0.3, name=f'选对手页返回大厅{attempt}')
+            if self.wait_until(lambda: self.page_key() == PAGE_ARENA_LOBBY,
+                               time_out=self.LOBBY_BACK_WAIT):
                 return True
             self.log_warning(f'第 {attempt} 次点左上返回后仍不在竞技场大厅（当前「{self.page_name()}」）')
+        self.send_key('esc')
+        if self.wait_until(lambda: self.page_key() == PAGE_ARENA_LOBBY, time_out=self.LOBBY_BACK_WAIT):
+            self.log_info('Esc 兜底回到了竞技场大厅')
+            return True
         return False
 
     def opponent_card_x(self, index):
