@@ -512,7 +512,8 @@ class BaseEtheriaTask(BaseTask):
 
     # ---------------- 点之前先确认它停住了 ----------------
     def consensus_box(self, find, label='', samples=stable_point.WINDOW_SAMPLES,
-                      max_spread=None, min_hits=stable_point.MINIMUM_HITS):
+                      max_spread=None, min_hits=stable_point.MINIMUM_HITS,
+                      seed=None, trailing_hits=None):
         """连看几帧，只认「停在同一处」的那一簇；返回 Consensus（含 center）。
 
         `find()` 返回 Box 或 None。出处 YES-BD2 image_utils.py:88-236：单帧坐标不算数——
@@ -523,23 +524,30 @@ class BaseEtheriaTask(BaseTask):
         # 相邻两次读数必须跨过 OCR 缓存（OCR_CACHE_TTL）：0.1 s 的间隔会读到同一份缓存，
         # 六帧变成同一帧重复六次，「共识」就成了永远通过——比不判更危险。
         gap = max(float(stable_point.SAMPLE_INTERVAL), float(self.OCR_CACHE_TTL) + 0.01)
+        def center_of(box):
+            return (float(getattr(box, 'x', 0) or 0) + float(getattr(box, 'width', 0) or 0) / 2.0,
+                    float(getattr(box, 'y', 0) or 0) + float(getattr(box, 'height', 0) or 0) / 2.0)
+
         points = []
-        for index in range(samples):
+        if seed is not None:
+            # 调用方刚在**同一帧**里读到过它（例如「等浮层出现」和「读挑战按钮」共用一次读屏），
+            # 这一帧直接当第一份采样：省掉一次 0.14–0.58 s 的整屏 OCR，观察窗不变。
+            points.append(center_of(seed))
+        need = samples - len(points)
+        for index in range(need):
             self.invalidate_ocr()
             box = find()
-            if box is None:
-                points.append(None)
-            else:
-                cx = float(getattr(box, 'x', 0) or 0) + float(getattr(box, 'width', 0) or 0) / 2.0
-                cy = float(getattr(box, 'y', 0) or 0) + float(getattr(box, 'height', 0) or 0) / 2.0
-                points.append((cx, cy))
-            if index + 1 < samples:
+            points.append(None if box is None else center_of(box))
+            if index + 1 < need:
                 self.sleep(gap)
+        extra = {}
+        if trailing_hits is not None:
+            extra['trailing_hits'] = int(trailing_hits)
         result = stable_point.consensus(
             points,
             screen_width=getattr(self, 'width', stable_point.REFERENCE_WIDTH) or stable_point.REFERENCE_WIDTH,
             maximum_spread=max_spread or stable_point.MAXIMUM_SPREAD_REFERENCE,
-            minimum_hits=min_hits)
+            minimum_hits=min_hits, **extra)
         if not result:
             self.log_info(f'{label or "控件"}位置还在动：{result.why}')
         return result
@@ -795,6 +803,7 @@ class BaseEtheriaTask(BaseTask):
     # 口径 = max(0.30, min(1.20, 采样相邻点击间隔 P25))；没有采样时用 0.6 s 兜底并在日志里说明。
     # 当前 0.4 s 来自 2026-12-04 竞技场采样（P25≈0.4 s）；拿到新采样就只改这一个常量。
     HUMAN_CLICK_GAP = 0.4
+    _last_click_at = 0.0                  # time.monotonic()，用来算「距上次点击还差多少」
 
     def release_stuck_button(self):
         """补发一次抬起消息，复位可能粘住的按下态；拿不到交互后端就静默跳过。"""
@@ -822,17 +831,38 @@ class BaseEtheriaTask(BaseTask):
     def click(self, x=-1, y=-1, move_back=False, name=None, interval=-1, move=True,
               down_time=None, after_sleep=0, key='left', hcenter=False, vcenter=False):
         """所有点击的唯一入口：先留人速间隔，再复位按下态，然后用较长的按下时长点。"""
-        # 「识别到就立刻点」是卡死的主要来源之一（浮层滑入、列表入场时读到的是动画中间帧），
-        # 所以每次点击前先停 HUMAN_CLICK_GAP（口径见 AGENTS.md 的采样规则）。
-        if self.HUMAN_CLICK_GAP > 0:
-            self.sleep(self.HUMAN_CLICK_GAP)
+        # 「识别到就立刻点」是卡死的主要来源之一（浮层滑入、列表入场时读到的是动画中间帧）。
+        # 采样口径约束的是「相邻两次点击的间隔」，不是「每一下都停 0.4 秒」——动作链里已经
+        # 等过 2–3 秒（等浮层、位置共识）时再补满 0.4 秒纯属白等（2026-12-07 实测 4.08 s 里占 0.40）。
+        self._human_gap_wait()
         self.release_stuck_button()
         if not down_time or down_time < self.CLICK_DOWN_TIME:
             down_time = self.CLICK_DOWN_TIME      # 框架 click_relative 会显式传 0.02，这里抬到下限
-        return super().click(x, y, move_back=move_back, name=name, interval=interval,
-                             move=move, down_time=down_time,
-                             after_sleep=self._settle(after_sleep), key=key,
-                             hcenter=hcenter, vcenter=vcenter)
+        result = super().click(x, y, move_back=move_back, name=name, interval=interval,
+                               move=move, down_time=down_time,
+                               after_sleep=self._settle(after_sleep), key=key,
+                               hcenter=hcenter, vcenter=vcenter)
+        self._mark_click()
+        return result
+
+    def _mark_click(self):
+        """记一次点击的落地时刻；tap_real 也要记，否则物理点击之后的合成点击会白等。"""
+        self._last_click_at = time.monotonic()
+
+    def _human_gap_wait(self):
+        """补足「距上一次点击」还不够 HUMAN_CLICK_GAP 的那点时间。
+
+        本轮还没点过就什么都不等：规则要的是「别比人快」，不是「第一下也要等 0.4 秒」。
+        """
+        gap = float(getattr(self, "HUMAN_CLICK_GAP", 0) or 0)
+        if gap <= 0:
+            return
+        last = float(getattr(self, "_last_click_at", 0.0) or 0.0)
+        if not last:
+            return
+        wait = gap - (time.monotonic() - last)
+        if wait > 0:
+            self.sleep(wait)
 
     def click_rel(self, x, y, after_sleep=0.5, name=None, move=True):
         self._note_unconfirmed('click_rel', name)
@@ -1309,6 +1339,7 @@ class BaseEtheriaTask(BaseTask):
             # 而且挪回反而会在下一次点击前多一次跳位。光标就留在落点上。
             self.sleep(0.08)
         self.invalidate_ocr()
+        self._mark_click()
         self.log_info(f'物理点击 {name or ""} ({rel_x:.3f},{rel_y:.3f}) → 屏幕 ({x},{y})')
         if after_sleep:
             self.sleep(after_sleep)

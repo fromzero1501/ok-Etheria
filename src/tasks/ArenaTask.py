@@ -308,7 +308,8 @@ class ArenaTask(EtheriaOneTimeTask, BaseEtheriaTask, PageLayer):
         self.dump_texts('进选对手页失败，当前屏幕文本')
         raise CannotFindException('没有进入选择挑战对手页')
 
-    def _stable_box(self, finder, what):
+    def _stable_box(self, finder, what, samples=None, min_hits=None, seed=None,
+                    trailing_hits=None):
         """等动画停稳再取框：走基类 `consensus_box`（YES-BD2 的多点共识）。
 
         比旧版「连续两次读数差 ≤8 px」严格：6 帧里至少 5 帧落在同一簇、且最后 3 帧
@@ -324,7 +325,16 @@ class ArenaTask(EtheriaOneTimeTask, BaseEtheriaTask, PageLayer):
                 seen.append(box)
             return box
 
-        result = self.consensus_box(look, label=what)
+        extra = {}
+        if samples:
+            extra['samples'] = int(samples)
+        if min_hits:
+            extra['min_hits'] = int(min_hits)
+        if trailing_hits:
+            extra['trailing_hits'] = int(trailing_hits)
+        if seed is not None:
+            extra['seed'] = seed
+        result = self.consensus_box(look, label=what, **extra)
         if result and seen:
             return seen[-1]
         if seen:
@@ -347,25 +357,29 @@ class ArenaTask(EtheriaOneTimeTask, BaseEtheriaTask, PageLayer):
         return (left / self.width, top / self.height,
                 (left + width_px) / self.width, (top + height_px) / self.height)
 
-    def stable_challenge_box(self, hint=None):
+    def stable_challenge_box(self, hint=None, seed=None):
         """浮层「挑战」的稳定框；一次都没读到返回 None。
 
         hint 已知时只在这块 1/8 区域里做六帧共识（判据不变，只换读数范围）。
         区域读空时先用**单帧整屏**确认一次：整屏也读不到才算浮层已关（返回 None）；
         整屏读得到说明区域没框住（列表被拖动等），退回整屏六帧慢路径，不丢可靠度。
         """
+        quick = dict(samples=self.CHALLENGE_SAMPLES, min_hits=self.CHALLENGE_MIN_HITS,
+                     trailing_hits=self.CHALLENGE_TRAILING_HITS, seed=seed)
         if hint is None:
-            return self._stable_box(lambda: self.find_text(exact('挑战')), '浮层「挑战」')
+            return self._stable_box(lambda: self.find_text(exact('挑战')), '浮层「挑战」', **quick)
         area = self.challenge_area(hint)
         box = self._stable_box(lambda: self.find_text(exact('挑战'), area=area, reread=False),
-                               '浮层「挑战」')
+                               '浮层「挑战」', **quick)
         if box is not None:
             return box
         whole = self.find_text(exact('挑战'))
         if whole is None:
             return None
         self.log_warning(f'浮层「挑战」超出 1/8 区域（整屏实测({whole.x:.0f},{whole.y:.0f})），退回整屏共识')
-        return self._stable_box(lambda: self.find_text(exact('挑战')), '浮层「挑战」')
+        return self._stable_box(lambda: self.find_text(exact('挑战')), '浮层「挑战」',
+                                samples=self.CHALLENGE_SAMPLES, min_hits=self.CHALLENGE_MIN_HITS,
+                                trailing_hits=self.CHALLENGE_TRAILING_HITS, seed=seed)
 
     def stable_opponent_x(self, index):
         """等对手卡列表停稳再取第 index 张卡的实测 x；读不全就重读，最后才退回固定坐标。"""
@@ -466,6 +480,36 @@ class ArenaTask(EtheriaOneTimeTask, BaseEtheriaTask, PageLayer):
         bottom = min(self.height, box.y + box.height + 420)
         return (left / self.width, top / self.height, right / self.width, bottom / self.height)
 
+    def wait_popup_challenge(self, time_out=None):
+        """等「防守阵容」浮层出现，并把**同一帧**里读到的「挑战」框一起带回来。
+
+        返回 (挑战框或 None, 浮层是否已出现)。浮层已出现但没读到「挑战」（还在滑入）时
+        第一项为 None，调用方退回整屏兜底，不会因此多点一次卡片。
+
+        出处：等浮层与读按钮原来是两次独立读屏（各 0.15–0.58 s），一次读屏同时答这两问。
+        读区排除了顶栏（键位提示）与底部聊天栏（玩家喊话里也有「巅峰竞技场」，S55）。
+        """
+        time_out = POPUP_WAIT if time_out is None else float(time_out)
+        deadline = time.monotonic() + time_out
+        while True:
+            self.invalidate_ocr()
+            boxes = self.ocr(box=self.box_of_screen(*self.POPUP_WAIT_AREA)) or []
+            title = None
+            challenge = None
+            for box in boxes:
+                name = (getattr(box, 'name', '') or '').strip()
+                if '防守阵容' in name:
+                    title = box
+                elif name == '挑战':
+                    challenge = box
+            if title is not None:
+                return challenge, True
+            if self.stop_requested():
+                return None, False
+            if time.monotonic() >= deadline:
+                return None, False
+            self.sleep(0.2)
+
     def pick_opponent(self, index):
         """点第 index 张对手卡 → 等浮层出现 → 点浮层「挑战」。
 
@@ -482,21 +526,22 @@ class ArenaTask(EtheriaOneTimeTask, BaseEtheriaTask, PageLayer):
             if CARD_FOREGROUND_CLICK:
                 # 前台物理点击：激活窗口 + 真实按下/抬起。合成点击在窗口失焦时会被引擎
                 # 连成「按住 + 位移」把列表拖一下（stalls.md S13），这条路径不吃那个亏。
-                self.tap_real(x, OPPONENT_Y, after_sleep=0.4, name=label)
+                self.tap_real(x, OPPONENT_Y, after_sleep=0.15, name=label)
             else:
                 # 回退路径：对手卡是横向可拖动列表，点这种元素不发 WM_MOUSEMOVE（move=False），
                 # 避免「移动 + 按下」被引擎连起来判成一次拖拽。
-                self.click_rel(x, OPPONENT_Y, after_sleep=0.4, name=label, move=CARD_CLICK_MOVE)
-            # 浮层判据走全屏（只在浮层里出现的「防守阵容」）；
-            # 用区域判据会把随卡片左移的浮层切在框外，正是本次卡死的原因。
-            if self.wait_until(lambda: self.has_text(contains('防守阵容')), time_out=POPUP_WAIT):
+                self.click_rel(x, OPPONENT_Y, after_sleep=0.15, name=label, move=CARD_CLICK_MOVE)
+            # 一次读屏答两问：既确认浮层开了（「防守阵容」），又拿到同一帧的「挑战」框，
+            # 后面三帧共识把它当第一份采样，不再重复读一次（省 0.15–0.58 s）。
+            hint, seen = self.wait_popup_challenge()
+            if seen:
                 break
             self.log_warning(f'点第 {index} 张对手卡后 {POPUP_WAIT:g} 秒没出现防守阵容浮层')
         else:
             self.dump_texts('对手浮层没出来，当前屏幕文本')
             raise CannotFindException(f'点第 {index} 张对手卡后没有弹出防守阵容浮层')
 
-        self.click_popup_challenge()
+        self.click_popup_challenge(hint)
 
     # 浮层「挑战」的定位与点击。
     # 用户 2026-12-06：「可能是因为这个挑战偏左，把这个挑战的判定区域搞大一点」。
@@ -517,6 +562,13 @@ class ArenaTask(EtheriaOneTimeTask, BaseEtheriaTask, PageLayer):
     # 「区域不能太小，差不多 1/8 个屏幕大」），保持屏幕宽高比 → 1412x794 上 499x280。
     # 实测单帧 OCR：整屏 0.58 s、1/8 区域 0.14 s；六帧共识 4.77 s → 2.16 s。
     CHALLENGE_AREA_SCALE = 0.3536          # sqrt(0.125)：面积 1/8，长宽各 0.354
+    # 三帧共识：观察窗 0.52 s（帧间 0.26 s 必须跨过 OCR 缓存），足够覆盖滑入动画；
+    # 末 2 帧全中即算停稳。六帧 2.16 s 属于过度确认（2026-12-07 实测占总耗时 53%）。
+    CHALLENGE_SAMPLES = 3
+    CHALLENGE_MIN_HITS = 2
+    CHALLENGE_TRAILING_HITS = 2
+    # 等浮层时只读这块：排除顶栏（键位提示）与底部聊天栏（玩家喊话里也有「巅峰竞技场」）。
+    POPUP_WAIT_AREA = (0.10, 0.12, 0.98, 0.92)
 
     def _popup_challenge_gone(self):
         """轮询「挑战」是否消失：消失=点进去了，到上限仍未消失=按钮是灰的/没反应。"""
@@ -524,18 +576,22 @@ class ArenaTask(EtheriaOneTimeTask, BaseEtheriaTask, PageLayer):
             lambda: self.find_text(exact('挑战')) is None,
             time_out=self.POPUP_GONE_WAIT, settle_time=0))
 
-    def click_popup_challenge(self):
-        """点浮层底部「挑战」；点完 1 秒判浮层是否消失，没消失就再点，一直循环到消失。"""
-        # 浮层刚由 wait_until 判过出现，这一读命中 OCR 缓存（几乎不花时间），
-        # 拿它的位置圈出 1/8 区域，后面的六帧共识只在这块里读。
-        hint = self.find_text(exact('挑战'))
+    def click_popup_challenge(self, hint=None):
+        """点浮层底部「挑战」；点完 1 秒判浮层是否消失，没消失就再点，一直循环到消失。
+
+        hint 由 `wait_popup_challenge()` 在同一次读屏里带回：既用来圈 1/8 区域，
+        也当三帧共识的第一份采样（省一次 OCR，观察窗不变）。
+        """
+        if hint is None:
+            hint = self.find_text(exact('挑战'))
         for attempt in range(1, self.POPUP_CHALLENGE_TRIES + 1):
             if self.stop_requested():
                 raise TaskDisabledException('用户停止')
             if self.read_fight_count() == 0:
                 # 次数用完时「挑战」是灰的，点多少下都不会有反应——直接收工，别继续点。
                 raise OutOfAttempts('右上角挑战次数已为 0')
-            box = self.stable_challenge_box(hint)   # 1/8 区域六帧共识（hint 缺失/超出才回整屏）
+            # 第 1 次把 hint 当 seed（同一帧刚读过）；重试时它可能已经过期，不再当采样。
+            box = self.stable_challenge_box(hint, seed=hint if attempt == 1 else None)
             if box is None:
                 self.log_info('浮层「挑战」已不在屏幕上（上一次点击已经点出去）')
                 break
