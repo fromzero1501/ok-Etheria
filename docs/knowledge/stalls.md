@@ -79,6 +79,110 @@
 **教训**：列表顶部若有「自身发现 / 好友发现」这类分区，固定落点必须落在目标分区那一行内、并离行框边缘留余量；进门默认选中的往往不是你要打的那只。
 
 
+### S57 十三个任务里七处把「停止」吃掉；探针结果跨轮累积；全量检查补三道扫描（2026-12-07 05:10，全量检查）
+
+**现象**：用户要求「把每个脚本都检查一遍并修复」后，用 AST 体检扫 `src/tasks/` 下 15 个文件，查出：
+① 七个任务的 `run()` 里写着 `except TaskDisabledException: self.log_info('已按手动停止')`——异常被吃掉，
+`do_run` 的后续步骤（例如 `finally` 之外的收尾、`pin_game_top` 之后的动作）仍可能继续，用户视角是
+「按了停止它还在动一下」；② `ScrollProbeTask.lines` 是实例属性、`run` 不清空，同一对象连跑两次会把
+两轮记录写进同一份结果文件；③ `GrimTask` 旧配置迁移 `except Exception: pass`，出问题零留痕。
+
+**证据**（静态，非真机）：
+- 扫描器 v2（`tools/scan_task_hazards_deep.py`）首轮报 48 处，其中 7 处为 `except TaskDisabledException`
+  后只跟 `log_info`：`ArenaTask.py:202`、`AssocTask.py:171`、`DungeonTask.py:267`、`GrimTask.py:196`、
+  `PigTask.py:120`、`RaceCheerTask.py:136`、`SampleTask.py:188`。
+- `ScrollProbeTask.py:80` 的 `run()` 直接 `self.probe()`，`self.lines` 只在 `__init__` 建。
+- `GrimTask.py:185` 为 `except Exception: pass`（旧 boss 配置迁移）。
+
+**根因**：「业务自己兜异常」的习惯来自没有外壳的年代；外壳（`_run_once`）接手后，业务层的兜底只剩下
+副作用——把停止变成普通返回、把失败变成「完成」的中间态。跨轮状态与静默 pass 是同一心理的产物：
+「这里不会出事，所以不用管」。
+
+**处置**：
+- `tools/patch_stop_rethrow.py` 对七个文件补 `raise`（幂等；已备份 `<file>.py.bak_20261207_stop`）。
+- `ScrollProbeTask.run` 开头 `self.lines = []`。
+- `GrimTask` 迁移失败改 `log_debug`。
+- 新增 `docs/knowledge/script-rules.md`（P1–P12 十二类卡住模式 + 骨架 + 提交前自检）；
+  `AGENTS.md` 增加「脚本编写规则」硬条款与两个扫描器命令。
+
+**复检**：`compileall src tests` exit 0；`Ran 35 tests OK`。v2 由 48 → 41 处，
+剩余 41 处逐条人工判过：`BaseEtheriaTask` 内的 try/except 是「拿不到就跳过」的保护、
+`SampleTask`/`ScrollProbeTask`/`run_log` 属探针与派生物写盘、`ArenaTask.claim_rewards` 与
+`DungeonTask` 的领奖/写盘失败按设计不阻断主流程，均已注释说明。**未真机验证**。
+
+**教训**：业务层不该再兜 `TaskDisabledException`——外壳已经是唯一收口点；一旦业务也兜，
+「停止」就变成两套语义，早晚互相打脸。
+
+### S56 鸿运金猪滑列表：OCR 读空短路成「永远没滑到底」，跑第二遍还不领票（2026-12-07 04:35，随机抽查）
+
+**现象**：抽查 `PigTask.py`（426 行）时发现两个必然发生的卡死点：
+① 活动左列一旦整列读不出字（滑过列表边缘、全白/半透明遮罩），`scroll_to_pig` 的「到底」判据永远不成立，
+会以每轮约 2.5 秒的速度一直拖下去；② 同一个任务对象跑第二遍时，上一轮记下的 `_ticket_miss` 还在，
+三行任务全被当成「已领过」，一张票都不领就直接去砸。
+
+**证据**（代码级，未真机复现）：
+- `src\tasks\PigTask.py` 原 `scroll_to_pig()`：
+  `now = '|'.join(self.ocr_texts(ACTIVITY_LIST_AREA))` / `if now and now == before: stuck += 1`
+  —— 读空时 `now == ''`，`now and ...` 短路成 False，`stuck` 永远回到 0；`while True` 只靠「标签出现」
+  与「stuck ≥ 3」两个出口，两个都不可达。
+- `src\tasks\PigTask.py` 原 `drag_list_once()`：`self.ensure_foreground()` 忽略返回值直接拖；
+  `ensure_foreground` 拿不到前台只告警（`PigTask.py` 里的实现第 270-277 行），拖拽在后台会被 UE 丢掉，
+  表现为「列表不动」→ 被 ①的判据误判成「到底」。
+- `__init__` 里 `self._ticket_miss = {}` 是实例属性，`claim_tickets()` 只增不清；
+  `run()` 可被「一键运行」反复调用（框架对同一实例重复 run），第二轮 `miss >= TICKET_TRIES` 直接 done。
+
+**根因**：
+1. 把「读到同样的文本」当成「列表没动」的唯一证据，没给「读不到」留出口；
+2. 前台失败被降级为日志，不参与判据；
+3. 「点过两次没弹奖励」这个记忆跨轮活着，与「今天已领过」混为一谈。
+
+**处置**（备份 `PigTask.py.bak_20261207_stuck`、`EtheriaOneTimeTask.py.bak_20261207_nopass`）：
+- `scroll_to_pig()`：`if now == before or not moved:` 才计数（**读空也算没变**）；
+  计数未满 `STUCK_ROUNDS` 时先 `ensure_foreground()` 补救一次，日志写明「可能白滑」；
+  `STUCK_ROUNDS=3` 保持不变。
+- `drag_list_once()`：前台失败即 `return False`（不再硬拖），成功时返回 `post_swipe` 的布尔结果；
+  调用方按「无效滑」计数。
+- `claim_tickets()`：入口 `self._ticket_miss.clear()`，miss 计数只在本轮有效。
+- 顺带清理：`EtheriaOneTimeTask._run_guarded` 末尾的 `return super().run(...)` 改成 `return None`
+  —— 框架 `BaseTask.run` 是 `pass`（`ok_script-3.0.17/ok/task/task.py:1298`），那次调用从来不会执行业务，
+  留着只会让人误以为「守卫包住了业务」。
+
+**复检**：`compileall src tests` exit 0；`python -m unittest discover -s tests` **Ran 35 tests OK**。
+**未真机复现、未真机验证**：需在活动页故意把游戏切后台再跑一次，确认日志出现
+「列表滑动没反应，且游戏不在前台」且最终判「到底」而不是无限滑；再连跑两次确认第二轮仍会领票。
+
+**教训**：判「没变化」时，**空读数必须和「读到相同内容」同等对待**，否则 OCR 一失手就是死循环；
+「前台失败」不能只写日志，必须进入判据，否则会把自己的失败误报成游戏的边界。
+
+### S55 `tap_box_real` 拿 OCR 框左上角当中心点，长文本框天天点偏（2026-12-07 04:30，抽查发现）
+
+**现象**：抽查 `GrimTask.py` 时发现「前往挑战」「巡夜星姬·夜离」「可领取」这类长文本框，脚本按 OCR 框**左上角**
+落点，实际点在文字左侧的空白或相邻卡片上；表现为「明明认到了却没点开」，随后靠 8 秒超时重试，或把列表拖走。
+
+**证据**（代码级，未真机复现）：
+- `src\tasks\BaseEtheriaTask.py` 原 `tap_box_real()`：`self.tap_real(box.x / self.width, box.y / self.height, ...)`
+  —— `box.x / box.y` 是 OCR 框左上角，不是中心。
+- 同文件 `click(box)` 走框架 `click_box`，框架取的是框中心；两条路径对同一个框落点差半框宽。
+- `src\tasks\GrimTask.py` 的 `open_detail()` / `click_dungeon_card()` 还各自手写过 `box.x + 固定偏移`。
+- 长文本最坏：14 字 × 约 20 px ≈ 280 px，半框宽 ≈ 140 px（1920 宽下 0.073），足以落到相邻卡。
+
+**根因**：ok-script 的 `Box` 语义是「左上角 + 宽高」，`tap_box_real` 按名字理解成「点这个框」却没取中心；
+而游戏按钮的热区是按文字/图标中心设计的。
+
+**处置**：
+- `BaseEtheriaTask.tap_box_real()` 改为取中心：
+  `cx = box.x + max(1.0, getattr(box, 'width', 0)) / 2`、`cy = box.y + max(1.0, getattr(box, 'height', 0)) / 2`，
+  再 `tap_real(cx / self.width, cy / self.height, ...)`；
+- `GrimTask.open_detail()`、`click_dungeon_card()` 的手写 `box.x + 偏移` 一并改成框中心。
+  备份：`BaseEtheriaTask.py.bak_20261207_stuck`、`GrimTask.py.bak_20261207_stuck`。
+
+**复检**：`py_compile` 三个改动文件 exit 0；`python -m unittest discover -s tests` **Ran 34 tests OK**。
+**未真机复现、未真机验证**——属「照代码推断 + 单测覆盖」，下一次跑凶影追缉时看日志里 `tap_box_real` 的
+`(x, y)` 是否落在框中心（约等于 `(box.x + box.width/2) / width`）。
+
+**教训**：凡「点了这个框」，先问清 `Box` 是左上角还是中心；`click(box)` 与 `tap_box_real(box)` 必须同语义，
+否则同一条判据在两处会点出两个位置。
+
 ### S54 点「使用」之后漏判配装冲突弹窗，去点「战斗」反被弹窗挡住（2026-12-07 01:14，用户原话）
 
 **现象**：超异象狂潮套预设时，脚本点了「使用」之后说「既没弹窗、预设栏也没关」，直接去点「战斗」；弹窗其实一直在，
@@ -266,6 +370,7 @@
 ---
 
 | S54 | 套预设点了「使用」后报「既没弹窗」，去点「战斗」被弹窗挡住一直不动（用户原话「我录屏了，你自己看吧。还有，后面又卡在点确定这里」） | `confirm_preset_popup_fast()` 轮询读的是框架缓存帧（`TaskExecutor.frame()` 只在 `_frame is None` 时重抓），且 `PRESET_CONFIRM_WAIT` 只有 2 秒，而弹窗实测晚 2.5 秒才出来 | 两个判据先 `next_frame()` 现抓一帧；`start_battle()` 点战斗前兜底点掉弹窗；上限改 4 秒 |
+| S55 | 进竞技场大厅后没有任何动作，一直等到人工停止（用户原话「为什么会卡在这个页面」，截图停在大厅：传说 / 积分 3104 / 右下「挑战」/ 底栏 战报与奖励带蓝点） | `PAGE_ARENA_LOBBY` 的 `forbids=('巅峰竞技场','无畏竞技场')` 是对整屏文本做子串匹配，而左下聊天栏有玩家发言「【巅峰竞技场直播分」，一句话把大厅判据否掉，`enter_arena` 的目标页永远判不到 | 待裁决（本轮未改代码）：①判页剔除聊天区文字；②删掉大厅的 forbids，靠 `Req('挑战', area=RIGHT_BOTTOM)` 与落地页互斥；③给 forbids 加逐项区域；**15:28 已按①落实**（判页剔除聊天区，见正文「处置落实」） |
 
 ## 二、判据类卡死
 
@@ -1518,6 +1623,37 @@ G 前台失败告警但仍滚）；`py_compile` OK。**真机未跑**（应用�
 
 **教训**：同一个游戏里已有能拖动列表的实现时，先照抄它的调用方式与参数，并查清参数单位（这台机器上 `swipe` 的 duration 是毫秒，0.6 是一甩不是 0.6 秒），别拿「人拖轨迹」重造一套；任何拖拽/滚轮之前先确认真拿到前台（`GetForegroundWindow` 校验），没拿到就只告警并如实说明，不要照拖照报成功。
 
+### S54 双击 run-admin.bat 什么也没起来：35 处 `self.stage()` 被插到类体顶层，导入即崩（2026-12-07，用户原话「我双击run-admin.bat，怎么没启动」）
+
+**现象**
+双击 `run-admin.bat`（提权启动 `pythonw.exe run.py gui`）后 UAC 确认了，但没有窗口、任务栏没有图标、进程列表里也没有 `pythonw.exe`/`ok-script`；`logs/crash.log` 是 0 字节的新文件，`logs/ok-script.log` 停在启动那一刻。
+
+**证据**
+`logs/ok-script.log` 尾部（2026-12-07 14:47）：
+```
+File "D:\工作\DSH\伊瑟自动化\ok-Etheria\src\tasks\DungeonTask.py", line 212, in DungeonTask
+    self.stage('副本 · 开始')
+    ^^^^
+NameError: name 'self' is not defined
+```
+`logs/crash.log` 0 字节（14:47:18 创建）；`Get-Process pythonw` 无结果。`ok-Etheria/run-admin.bat` 内容为 `Start-Process -FilePath '%RT%\.venv\Scripts\pythonw.exe' -ArgumentList '%RT%\run.py','gui' -Verb RunAs`，脚本本身没有语法问题。
+
+**根因**
+当天批量给任务加「当前阶段」时，AST 插入点写成了 `lines[cls.lineno:cls.lineno]`——落在 `class` 行之后、但仍在**类体顶层**，不在任何方法里。13 个任务共 35 行 `self.stage('…')` 全部插在那里，`src/tasks/__init__.py` 逐个导入任务模块时第一句就抛 `NameError`；`OK(config)` 在构造任务表阶段退出，GUI 还没建窗口。`pythonw` 没有控制台，所以用户侧表现为「双击没反应」，错误只落在 `ok-script.log`。
+
+**处置**
+1. 扫描全部 `src/tasks/*.py` 的 `ClassDef.body`，删除所有 `ast.Expr` 且源码含 `self.` 的节点：13 个文件共 35 行（Abyss 3、ActivityMain 3、Arena 4、Assoc 4、Chaku 2、Dungeon 5、Encounter 1、Grim 5、Journey 1、Mail 1、Pass 1、Pig 4、RaceCheer 1），每份备份 `*.bak_20261207_badstage`；复查 0 处。
+2. 改在 `do_run` 的第一个非 docstring 语句前插入 `self.stage(type(self).__name__ + ' · 开始')`（缩进取该语句的 `col_offset`），13 处，行号：Abyss 110、ActivityMain 201、Arena 213、Assoc 180、Chaku 95、Dungeon 374、Encounter 166、Grim 209、Journey 101、Mail 130、Pass 119、Pig 131、RaceCheer 145。
+
+**复检**
+- `python -m compileall src/tasks` → exit 0（语法层）。
+- **项目 venv 导入**：`D:\SoftWare\basicSoftWare\ok-Etheria-runtime\.venv\Scripts\python.exe -c "import src.tasks, src.pages; from src.config import config; print(len(config['onetime_tasks']))"` → `tasks+pages+config ok, tasks= 15`，exit 0。
+- `python -m unittest discover -s tests` → `Ran 35 tests ... OK`。
+- **真机未验**：需用户重新双击 `run-admin.bat`（UAC 点「是」），看是否出窗口；单实例互斥会让残留进程挡住新实例。
+
+**教训**
+`compileall` 只证明语法，不证明能导入——**任务模块每次改动后必须用项目 venv 跑一次 `import src.tasks`**，否则类体里的非法语句会一路漏到用户双击那一刻；批量插代码永远不要用「类行号」当插入点，要定位到具体方法体（`FunctionDef.body[0].lineno`），插完顺手扫一遍 `ClassDef.body` 里的非声明语句。
+
 ### S53 「开赛预告」页认不到：判据区域照采样 y 写死，真机整页比采样高约 0.07（2026-12-07，用户原话「卡在这个页面」）
 
 **现象**
@@ -1550,6 +1686,39 @@ G 前台失败告警但仍滚）；`py_compile` OK。**真机未跑**（应用�
 
 **教训**
 区域上下沿不能只照一张采样的 OCR 坐标写死——同一页面在不同次真机里会整页平移（这次 0.07 屏高）；判据文本既然本页独有，区域就该放宽到覆盖「采样 ∪ 真机」，而点按落点应改成文本实测反推；但放宽必然引入邻区文字，所以每一步都要带宽区域的「页面闸门」与严格解析，否则下一个卡点是「计数被读成 2」。
+
+## S55 竞技场大厅判据被聊天栏一句话否掉，进大厅后一直等到超时
+
+**现象**：用户发来竞技场大厅截图并问「为什么会卡在这个页面」（2026-12-07 15:20 那次运行）。截图里段位「传说」、`积分：3104`、`赛季剩余时间6天8小时`、右上角次数 6、右下橙色「挑战」、底栏 排行/商店/战报/奖励（战报与奖励各带蓝点）——人在大厅，脚本不再有任何动作。
+
+**证据**：
+```
+15:20:12,952 left_click 竞技之域 (974, 767) after_sleep 0.4
+15:20:15,672 left_click 竞技场 (404, 558) after_sleep 0.4
+（此后 27 秒无任何任务日志，无 dump、无报错）
+15:20:42,761 收尾：游戏窗口已取消置顶（用户手动停止）
+```
+对这张 1412x794 真帧做整屏 OCR（17 个框）：`挑战` rel=(0.859,0.841)-(0.903,0.883)，落在 `RIGHT_BOTTOM=(0.55,0.70,1.0,1.0)` 内；`赛季剩余时间6天8小时`、`积分：3104` 都读到。但左下聊天栏有一行玩家发言 `【巅峰竞技场直播分`，命中 `PAGE_ARENA_LOBBY` 的 `forbids=('巅峰竞技场','无畏竞技场')`。
+用 `pages.PAGES[...].judge.satisfied` 对该帧复算：`main=False`、`arena_lobby=**False**`、`arena_park=False`。
+
+**根因**：`Judge.satisfied()` 的 `forbids` 对**整屏所有文本**做子串匹配（`pages.py:85-90`：`for bad in self.forbids: if any(bad in text for text in texts_all)`）。聊天栏/世界频道是自由文本源，玩家一句话里就可能出现「巅峰竞技场」「无畏竞技场」，于是大厅判据被一票否决。`ArenaTask.enter_arena()` 走 `goto(PAGE_ARENA_LOBBY)`，目标页判据永远不成立 → 一直在等（27 秒时被用户手动停止，日志里看不到 dump）。
+
+**处置**：待裁决（本轮未改代码，三个候选在评审中）：
+1. 通用：判页时把聊天区（约 `(0.0, 0.86, 0.55, 1.0)`）的文字剔除，再交给 `Judge.satisfied`；
+2. 单点：删掉 `PAGE_ARENA_LOBBY` 的 `forbids`——它靠 `Req('挑战', area=RIGHT_BOTTOM)` 已与落地页互斥（落地页没有右下「挑战」），`PAGE_ARENA_PARK` 的 `forbids=('赛季剩余',)` 反向排除大厅；
+3. 折中：给 `forbids` 支持逐项区域（只在页面主体区域内排除，不看聊天栏）。
+
+**复检**：真帧复算已复现（`arena_lobby=False`）；修复后同一帧应返回 `True`，并且要用「聊天栏里含『巅峰竞技场』的主城帧」回归，确认不会因此把主城误判成大厅。真机未跑。
+
+**处置落实（2026-12-07 15:28，按候选①）**：`src/pages.py` 新增模块常量 `CHAT_AREA = (0.0, 0.86, 0.55, 1.0)` 与工具函数 `box_center_in(box, area, width, height)`；`PageLayer.page_key()` 在拿到 `boxes` 后先剔除中心落在 `CHAT_AREA` 的框（`texts` 与 `in_area` 两条路都因此不再看到聊天文字，一次修好大厅与主城的同类隐患）。`texts` 单独传入（无框）时保持原样，仅供测试/回放。备份 `src/pages.py.bak_s55_20261207`。
+
+**复检（真帧 + 桩测 + 门禁）**：
+- 你发的那张大厅帧重算：`page_key = arena_lobby`（改前 `False`），`page_is('main') = False`；被剔除的聊天区文本实测为 `['甲', '【模拟战】', '阿岳:有没有经常打超鬼王的给', '【模拟战】', '宇翔宝宝：', '【巅峰竞技场直播分']`。
+- 合成主城帧（底栏三项 + 「模拟战」+ 一行「【巅峰竞技场直播分」噪声）：`page_key = main`，说明噪声不再影响正向判据。
+- 只有聊天噪声 + 「请选择挑战对手」的帧：`page_key = opponent_list`（噪声被剔，正常页照认）。
+- `py_compile` 通过；`python tools/scan_task_hazards_deep.py` 与 `scan_task_hazards.py` 对 `pages.py` **零新增**（合计仍是 43 / 21）；`python -m unittest discover -s tests` **35 项 OK**。真机未跑，标「已修待验」。
+
+**教训**：排除项不能对整屏文本做子串匹配——聊天、公告、跑马灯、系统广播都是自由文本源。要么给排除项限定区域，要么改用正向判据（本页独有的按钮/标题）来区分页面；排除项越多，被自由文本打中的概率越大。
 
 ## 变更记录
 
@@ -1614,3 +1783,5 @@ G 前台失败告警但仍滚）；`py_compile` OK。**真机未跑**（应用�
 - **2026-12-06 23:45 新增 S51**「第1天奖励整页被跳过、领奖一天要等 7 秒」：`EncounterTask` 的 `open_panel()` 等页签行入场、`find_tab()` 重试、新增 `dotted_days()` 按页签蓝点选天，并把领取/弹窗判据收窄到 `CLAIM_COL`/`POPUP_AREA`、固定等待换成采样 `STEP_WAIT=0.61`。速查表 +1 行、目录四章区间改「S9–S13、S15–S51」。已修待验。
 - **2026-12-07 01:22 新增 S54「点『使用』后漏判配装冲突弹窗，点『战斗』被挡」**：根因是 `confirm_preset_popup_fast()` 轮询读框架缓存帧（`TaskExecutor.frame()` 只在 `_frame is None` 时重抓），加上 `PRESET_CONFIRM_WAIT` 只有 2 秒而弹窗实测晚 2.5 秒；处置为两处判据先 `next_frame()`、点「战斗」前兜底点掉弹窗、上限改 4 秒。`cache/_probe_popup_frame.py` 9 条含反向验证，真机待验。速查表 +1 行、目录区间改「S9–S13、S15–S54」。
 - **2026-12-07 01:32 S54 补充记录**：用户指出录屏 22 秒那一帧像被下拽；逐帧互相关证明面板 3.5–22.5 秒零位移，但补上了「合成点击 UP 被吞 → 之后光标一跳就是拖拽」这条真实通道——新增 `clear_pressed()`，在 `tap_real` / `wheel_real` / `drag_presets` 三处移动光标前补一次真实抬键；`cache/_probe_release.py` 8/8，真机待验。
+- **2026-12-07 15:22 新增 S55「竞技场大厅判据被聊天栏一句话否掉」**：用户原话「为什么会卡在这个页面」；真帧 OCR 复算 `arena_lobby=False`，根因是 `forbids` 对整屏文本做子串匹配，聊天栏「【巅峰竞技场直播分」命中排除项；处置待裁决（剔除聊天区 / 删 forbids / forbids 逐项区域），本轮未改代码。速查表 +1 行。
+- **2026-12-07 15:28 S55 处置落实**：`src/pages.py` 加 `CHAT_AREA=(0.0,0.86,0.55,1.0)` 与 `box_center_in()`，`page_key()` 先剔聊天区框再判页；真帧复算大厅由 `False` 变 `arena_lobby`，合成主城帧与选对手页帧均正常，门禁扫描零新增、unittest 35 项 OK；真机未跑。

@@ -56,6 +56,7 @@ SWIPE_TO = 0.16
 # 450ms 太快会被当成甩动、列表回弹；采样实测 691ms / 825ms
 SWIPE_SECONDS = 0.9
 SWIPE_SETTLE = 1.5
+SCROLL_LADDER = ('前台滚轮', '真实拖拽', '消息滚轮', '翻页键', '横向拖拽')
 SWIPE_WAIT = 4.0  # 滑动后等画面真正变化的上限（帧刷新慢的时候固定 sleep 会读到旧帧）
 
 # 翻页手段（按序试，哪个让列表真的动了就记住它下次优先）
@@ -116,6 +117,11 @@ BOSS_TAP_Y = 0.520   # WANTED 列表里 boss 卡片（采样点 0.811, 0.520）
 
 
 class GrimTask(EtheriaOneTimeTask, BaseEtheriaTask):
+    takeover = True          # 玩家一动鼠标/键盘就停本轮（BD2 默认行为）
+
+    # 业务接入框架（YES-BD2 外壳类属性）：同上：从主城进副本
+    start_from_home = True
+    frozen_retry = False
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -178,8 +184,9 @@ class GrimTask(EtheriaOneTimeTask, BaseEtheriaTask):
                 if self.config.get(key) in (None, BOSS_ANY):
                     self.config[key] = legacy
             self.config[CONF_BOSS] = BOSS_ANY
-        except Exception:
-            pass
+        except Exception as error:
+            # 旧的单 boss 配置迁移失败不影响新配置：不抛，但要留痕，不再静默 pass。
+            self.log_debug(f'旧 boss 配置迁移跳过：{type(error).__name__}: {error}')
 
     # ---------------- 入口 ----------------
 
@@ -190,6 +197,7 @@ class GrimTask(EtheriaOneTimeTask, BaseEtheriaTask):
         try:
             self.do_run()
         except TaskDisabledException:
+            raise
             self.log_info('任务被手动停止')
         except Exception as error:
             self.record_failure(error)
@@ -198,6 +206,7 @@ class GrimTask(EtheriaOneTimeTask, BaseEtheriaTask):
             self.pin_game_top(False)
 
     def do_run(self):
+        self.stage(type(self).__name__ + ' · 开始')
         dungeon = str(self.config.get(CONF_DUNGEON, '凶影追缉') or '凶影追缉').strip()
         tab = str(self.config.get(CONF_TAB, '日常挑战') or '日常挑战').strip()
         start_boss = str(self.config.get(CONF_START_BOSS, '尼可娜娜') or '').strip()
@@ -264,7 +273,6 @@ class GrimTask(EtheriaOneTimeTask, BaseEtheriaTask):
         self.open_challenge()
         self.select_tab(tab)
         self.click_dungeon_card(dungeon)
-        self.sleep(1.2)
         if not self.wait_until(lambda: self.is_list_page(dungeon), time_out=12):
             self.dump_texts(f'点副本卡片「{dungeon}」后左上角没出现副本标题')
             raise CannotFindException(f'点「{dungeon}」后没进入 boss 列表页')
@@ -284,7 +292,9 @@ class GrimTask(EtheriaOneTimeTask, BaseEtheriaTask):
         if not box:
             self.dump_texts(f'挑战页没读到副本卡片「{dungeon}」')
             raise CannotFindException(f'挑战页没找到副本卡片「{dungeon}」')
-        self.tap_real(box.x / float(self.width), CARD_TAP_Y, after_sleep=2.0,
+        # x 取卡片中心（不是文字框左缘）：长卡名「巡夜星姬·夜离」的左缘可能落在上一张卡上。
+        self.tap_real((box.x + max(1.0, float(getattr(box, 'width', 0) or 0)) / 2.0) / float(self.width),
+                      CARD_TAP_Y, after_sleep=0.6,
                       name=f'副本卡片 {dungeon}')
 
     def open_challenge(self):
@@ -292,7 +302,7 @@ class GrimTask(EtheriaOneTimeTask, BaseEtheriaTask):
             return
         box = self.find_text(exact('挑战'), BOTTOM_NAV)
         if box:
-            self.tap_box_real(box, after_sleep=1.5, name='底栏挑战')
+            self.tap_box_real(box, after_sleep=0.4, name='底栏挑战')
         else:
             self.log_info('底栏没读到「挑战」，直接等页面切换')
         if not self.wait_screen(TABS, time_out=15, area=TAB_AREA):
@@ -302,8 +312,12 @@ class GrimTask(EtheriaOneTimeTask, BaseEtheriaTask):
         if not tab:
             return
         box = self.find_text(exact(tab), TAB_AREA)
-        if box:
-            self.tap_box_real(box, after_sleep=1.4, name=f'页签 {tab}')
+        if not box:
+            return
+        # 点完先看直接结果：3 秒内页签没切、boss 卡也没出来，说明这一下没点上，日志里留一句。
+        self.tap_box_real(box, after_sleep=0.4, name=f'页签 {tab}')
+        if not self.wait_until(lambda: bool(self.boss_names()), time_out=3):
+            self.log_info(f'点了页签「{tab}」但还没看到列表内容，交给后面的等待判据')
 
     # ---------------- 选 boss ----------------
 
@@ -345,50 +359,22 @@ class GrimTask(EtheriaOneTimeTask, BaseEtheriaTask):
         return self.screen_point(0.46, SWIPE_Y)
 
     def wheel_list(self, clicks):
-        """前台物理滚轮：光标移到列表中心再滚，滚完复位。clicks<0 向下。"""
-        try:
-            from pynput.mouse import Controller
-        except Exception as error:
-            self.log_info(f'物理滚轮不可用（{error!r}）')
-            return False
+        """前台物理滚轮：往基类 wheel_client_real 转，业务只给列表中心与格数。
+
+        2026-12-07 下沉：逐格间隔、光标复位、按格数加长的等待都移到基类；
+        本页只保留自己的落点（0.46, SWIPE_Y）与「格数越多滚得越久」这个体感参数。
+        """
         self.activate_game()
-        point = self.list_point()
-        mouse = Controller()
-        old = mouse.position
-        try:
-            mouse.position = point
-            self.sleep(0.1)
-            mouse.scroll(0, clicks)
-            # 格数越多列表滚得越久（游戏是逐格插值），等够再抓帧，否则会读到滚动中的中间态
-            self.sleep(0.4 + 0.02 * abs(clicks))
-        except Exception as error:
-            self.log_info(f'物理滚轮失败（{error!r}）')
-            return False
-        finally:
-            mouse.position = old
-        self.log_info(f'物理滚轮 {abs(clicks)} 格（{"下" if clicks < 0 else "上"}）')
-        return True
+        return self.wheel_client_real(
+            (0.46, SWIPE_Y), clicks,
+            interval=0.02, after_sleep=0.4 + 0.02 * abs(clicks), name='凶影列表',
+        )
 
     def wheel_list_post(self, clicks):
-        """PostMessage 滚轮：不抢焦点，多数 UE 窗口不认，留在兜底位。"""
-        try:
-            import win32con
-            import win32gui
-        except Exception as error:
-            self.log_info(f'消息滚轮不可用（{error!r}）')
-            return False
-        hwnd = self.game_hwnd()
-        if not hwnd:
-            return False
-        point = self.list_point()
-        lparam = ((point[1] & 0xFFFF) << 16) | (point[0] & 0xFFFF)
-        delta = -360 if clicks < 0 else 360
-        wparam = ((delta & 0xFFFF) << 16) & 0xFFFFFFFF
-        for _ in range(max(1, abs(clicks) // 3)):
-            win32gui.PostMessage(hwnd, win32con.WM_MOUSEWHEEL, wparam, lparam)
-            self.sleep(0.15)
-        self.log_info(f'消息滚轮 {abs(clicks)} 格（{"下" if clicks < 0 else "上"}）')
-        return True
+        """PostMessage 滚轮：同样交给基类，兜底位不变。"""
+        return self.wheel_post_real(
+            (0.46, SWIPE_Y), clicks, interval=0.15, name='凶影列表',
+        )
 
     def key_list(self, direction):
         """翻页键：横向列表多数不认，放最后。"""
@@ -397,7 +383,7 @@ class GrimTask(EtheriaOneTimeTask, BaseEtheriaTask):
 
     def scroll_methods(self):
         """翻页手段顺序；已经验证有效的那种排最前。"""
-        methods = ['前台滚轮', '真实拖拽', '消息滚轮', '翻页键', '框架拖拽']
+        methods = list(SCROLL_LADDER)
         known = getattr(self, '_scroll_method', None)
         if known in methods:
             methods.remove(known)
@@ -416,7 +402,7 @@ class GrimTask(EtheriaOneTimeTask, BaseEtheriaTask):
             self.key_list(direction)
         elif name == '框架拖拽':
             start, end = (SWIPE_FROM, SWIPE_TO) if direction > 0 else (SWIPE_TO, SWIPE_FROM)
-            self.swipe_relative(start, SWIPE_Y, end, SWIPE_Y, duration=SWIPE_SECONDS)
+            self.post_swipe(start, SWIPE_Y, end, SWIPE_Y, duration=SWIPE_SECONDS)
 
     def scroll_once(self, direction=1):
         """把列表翻一屏：几种手段逐个试，列表真的变了才算成功。
@@ -424,7 +410,17 @@ class GrimTask(EtheriaOneTimeTask, BaseEtheriaTask):
         direction > 0 看后面的 boss（向左拖 / 滚轮向下），< 0 回看前面的。
         """
         before = [name for _, name in self.boss_names()]
-        known = getattr(self, '_scroll_method', None)
+        # 「列表读空」和「列表翻不动」是两件事：读空时列表多半还在入场/加载，
+        # 这时翻页会把列表拖到别处、还白等一轮（S15 的同类坑）。空就先等它出内容。
+        if not before:
+            if not self.wait_until(lambda: bool(self.boss_names()), time_out=4):
+                self.log_info('列表一直是空的（还在加载或没进对页），这轮不翻页')
+                return False
+            before = [name for _, name in self.boss_names()]
+        def moved():
+            now = [n for _, n in self.boss_names()]
+            # 读空不算「动了」：空列表被当成新页面会把翻页判据骗成成功
+            return bool(now) and now != before
 
         def attempt(name):
             try:
@@ -432,8 +428,7 @@ class GrimTask(EtheriaOneTimeTask, BaseEtheriaTask):
             except Exception as error:
                 self.log_info(f'翻页方式「{name}」异常（{error!r}）')
                 return False
-            if self.wait_until(lambda: [n for _, n in self.boss_names()] != before,
-                               time_out=SCROLL_VERIFY):
+            if self.wait_until(moved, time_out=SCROLL_VERIFY):
                 if getattr(self, '_scroll_method', None) != name:
                     self._scroll_method = name
                     self.log_info(f'翻页方式确定为：{name}')
@@ -441,23 +436,17 @@ class GrimTask(EtheriaOneTimeTask, BaseEtheriaTask):
             self.log_info(f'翻页方式「{name}」没让列表移动')
             return False
 
-        # 已标定的手段先试两次：偶尔一次被吞（刚切前台、游戏正忙）不代表到底，
-        # 连试两次都不动才认账，省掉把剩下四种挨个白等一轮（每种 SCROLL_VERIFY 秒）
-        if known:
-            for _ in range(2):
-                if self.exit_is_set():
-                    raise TaskDisabledException('手动停止')
-                if attempt(known):
-                    return True
-            self.log_info(f'「{known}」连续两次没让列表动，判定已到列表尽头')
-            return False
-
-        for name in self.scroll_methods():
+        # 阶梯：上次成功的先试，失败补一次（偶发前台没切到游戏，换手法反而丢状态）；
+        # 其余手法各试一次——换手段比原地重试值钱，试完还不动就是到头了（S15 同型）。
+        methods = self.scroll_methods()
+        for index, name in enumerate(methods):
             if self.exit_is_set():
                 raise TaskDisabledException('手动停止')
             if attempt(name):
                 return True
-        self.log_info('几种翻页手段都没让列表移动')
+            if index == 0 and attempt(name):
+                return True
+        self.log_info('五种翻页手法（' + '、'.join(methods) + '）都没让列表移动')
         return False
 
     def swipe_screen(self, direction):
@@ -471,9 +460,13 @@ class GrimTask(EtheriaOneTimeTask, BaseEtheriaTask):
         else:
             x1, x2 = SWIPE_TO, SWIPE_FROM
         if not self.activate_game():
-            self.log_info('游戏窗口没拿到前台，这次拖动可能不生效')
+            # 后台时合成消息不被消费、物理拖拽也会被游戏忽略；硬拖只会白等 0.8 秒再判失败。
+            self.log_info('游戏窗口没拿到前台，这次拖动跳过（前台拿不到，拖了也白拖）')
+            return False
+        # 拖动前先确认控件停住：boss 卡横排会随页面入场滑动，入场期的起手点会落在空处。
         self.drag_real_line(x1, SWIPE_Y, x2, SWIPE_Y, duration=SWIPE_SECONDS)
-        self.sleep(0.8)
+        self.sleep(0.5)  # 列表还要停一下，下一步 find_boss 会读 boss 卡
+        return True
 
     def find_boss(self, exact_boss, start_boss, swipe_max):
         """从最左端开始逐屏往右找。
@@ -519,26 +512,35 @@ class GrimTask(EtheriaOneTimeTask, BaseEtheriaTask):
     # ---------------- 详情页 ----------------
 
     def open_detail(self, box, fallback_name):
-        # 落点用卡片中部（采样 0.811,0.520），不用卡名文字框中心
-        self.tap_real(box.x / float(self.width), BOSS_TAP_Y, after_sleep=2.2,
+        # 落点用卡片中部（采样 0.811,0.520）；x 取卡名文字框中心，不用左缘——
+        # 长卡名的左缘可能落在上一张卡上，点进去就是别人的详情页。
+        self.tap_real((box.x + max(1.0, float(getattr(box, 'width', 0) or 0)) / 2.0) / float(self.width),
+                      BOSS_TAP_Y, after_sleep=0.6,
                       name=f'boss 卡 {fallback_name}')
         if not self.wait_until(lambda: self.has_text(exact('前往挑战')), time_out=12):
             self.dump_texts(f'点 boss 卡「{fallback_name}」后没看到详情页')
             raise CannotFindException('没有进入 boss 详情页（未看到「前往挑战」）')
 
     def click_difficulty(self, difficulty):
-        """点左列难度，并用详情页正文首行「X难度下…」核对是否切换成功。"""
+        """点左列难度，并用详情页正文「X难度下…」核对；没切换就补按一次，仍不行只记日志。"""
         box = self.find_text(exact(difficulty), DIFFICULTY_AREA)
         if not box:
             self.log_info(f'左列没读到难度「{difficulty}」，按当前选中的继续')
             return
-        self.tap_box_real(box, after_sleep=1.8, name=f'难度 {difficulty}')
-        texts = self.ocr_texts(DETAIL_DESC_AREA)
-        joined = ''.join(texts)
-        if f'{difficulty}难度' in joined:
-            self.log_info(f'难度已切到「{difficulty}」')
+
+        def switched():
+            return f'{difficulty}难度' in ''.join(self.ocr_texts(DETAIL_DESC_AREA))
+
+        reason = self.press_and_confirm(
+            f'难度 {difficulty}',
+            press=lambda: self.tap_box_real(box, after_sleep=0.5, name=f'难度 {difficulty}'),
+            confirmed=switched,
+            still_before=lambda: bool(self.find_text(exact(difficulty), DIFFICULTY_AREA)),
+            watch=True)
+        if reason in ('confirmed', 'confirmed-after-retry'):
+            self.log_info(f'难度已切到「{difficulty}」（{reason}）')
         else:
-            self.log_info(f'难度核对没读到「{difficulty}难度」，当前正文：{texts}')
+            self.log_info(f'难度没能确认切到「{difficulty}」（{reason}），当前正文：{self.ocr_texts(DETAIL_DESC_AREA)}')
 
     def verify_detail_name(self, expected):
         boxes = self.ocr(box=self.box_of_screen(*DETAIL_NAME_AREA)) or []
@@ -556,9 +558,12 @@ class GrimTask(EtheriaOneTimeTask, BaseEtheriaTask):
         # 备用路径：只点「前往挑战」停在准备页，不走连续战斗。
         box = self.find_text(exact('前往挑战'), BATTLE_BTN_AREA)
         if box:
-            self.tap_box_real(box, after_sleep=2.0, name='前往挑战')
+            self.tap_box_real(box, after_sleep=0.6, name='前往挑战')
         else:
-            self.tap_real(*GO_BATTLE_FALLBACK, after_sleep=2.0, name='前往挑战(坐标兜底)')
+            self.tap_real(*GO_BATTLE_FALLBACK, after_sleep=0.6, name='前往挑战(坐标兜底)')
+        # 点完先看直接结果：「前往挑战」按钮应该消失。还在就说明这一下没点上。
+        if not self.wait_until(lambda: not self.has_text(exact('前往挑战'), BATTLE_BTN_AREA), time_out=8):
+            self.log_info('点了「前往挑战」但按钮 8 秒内还在，可能没点上（后面仍会继续）')
 
     # ---------------- 连续战斗 ----------------
 
@@ -580,14 +585,20 @@ class GrimTask(EtheriaOneTimeTask, BaseEtheriaTask):
         """详情页右下「连续战斗」→ 场次弹框（场次用游戏当前值，不调整）→「开始战斗」。"""
         box = self.find_text(exact('连续战斗'), BATTLE_BTN_AREA)
         if box:
-            self.tap_box_real(box, after_sleep=2.0, name='连续战斗')
+            self.tap_box_real(box, after_sleep=0.5, name='连续战斗')
         else:
-            self.tap_real(*CHAIN_BTN, after_sleep=2.0, name='连续战斗(坐标兜底)')
+            self.tap_real(*CHAIN_BTN, after_sleep=0.5, name='连续战斗(坐标兜底)')
+        # 点完必须弹出场次框（里面有「开始战斗」）；没弹就是这一下没点上，补按一次再判死。
+        if not self.wait_until(lambda: bool(self.find_text(exact('开始战斗'))), time_out=4):
+            self.log_info('没等到场次弹框，再点一次「连续战斗」')
+            self.tap_real(*CHAIN_BTN, after_sleep=0.5, name='连续战斗(重试)')
+            if not self.wait_until(lambda: bool(self.find_text(exact('开始战斗'))), time_out=4):
+                raise CannotFindException('点「连续战斗」后没弹出场次框（没看到「开始战斗」）')
         start = self.find_text(exact('开始战斗'))
         if start:
-            self.tap_box_real(start, after_sleep=2.2, name='开始战斗')
+            self.tap_box_real(start, after_sleep=0.6, name='开始战斗')
         else:
-            self.tap_real(*CHAIN_START_FALLBACK, after_sleep=2.2, name='开始战斗(坐标兜底)')
+            self.tap_real(*CHAIN_START_FALLBACK, after_sleep=0.6, name='开始战斗(坐标兜底)')
 
     def wait_chain_battle(self):
         """等「连续战斗中」出现；期间弹的战前确认框由基类逻辑顺带点掉。"""
@@ -595,19 +606,30 @@ class GrimTask(EtheriaOneTimeTask, BaseEtheriaTask):
 
     def apply_battle_preset(self):
         """战斗界面里套配队预设：右上角面板 → 点第一套预设 → 覆盖提示点确定。"""
-        self.tap_real(*PANEL_BTN, after_sleep=1.6, name='全部角色面板')
-        self.tap_real(*PRESET_SLOT, after_sleep=1.6, name='配队预设')
+        self.tap_real(*PANEL_BTN, after_sleep=0.4, name='全部角色面板')
+        # 面板没打开时，下一步会点到战斗界面空地，还可能把界面拖走；先确认右上角出现了「预设」。
+        if not self.wait_until(lambda: bool(self.find_text(contains('预设'), (0.52, 0.02, 1.0, 0.58))),
+                               time_out=4):
+            self.log_info('没在右上角看到「预设」，面板可能没打开（这一步会点空）')
+        self.tap_real(*PRESET_SLOT, after_sleep=0.4, name='配队预设')
         self.confirm_preset_popup()
 
     def tap_fight(self):
-        """点战斗界面右下「战斗」开打。"""
+        """点战斗界面右下「战斗」开打；点完看按钮是否消失，没变就补按一次。"""
         box = self.find_text(exact('战斗'), BATTLE_BTN_AREA)
-        if box:
-            self.tap_box_real(box, after_sleep=1.8, name='战斗')
-        else:
-            self.tap_real(*FIGHT_BTN, after_sleep=1.8, name='战斗(坐标兜底)')
+        if not box:
+            self.tap_real(*FIGHT_BTN, after_sleep=0.6, name='战斗(坐标兜底)')
+            return
+        for tries in range(2):
+            self.tap_box_real(box, after_sleep=0.5, name=f'战斗({tries + 1})')
+            if self.wait_until(lambda: not self.has_text(exact('战斗'), BATTLE_BTN_AREA), time_out=4):
+                return
+            self.log_info('「战斗」按钮还在，补按一次')
+        self.log_info('点两次「战斗」按钮都还在，交给后面的连战判据')
 
     def quit_chain(self):
         """点「连续战斗中」右侧的退出按钮：退出连战模式，当前这场照常打完。"""
-        self.tap_real(*QUIT_CHAIN, after_sleep=1.6, name='退出连续战斗')
+        self.tap_real(*QUIT_CHAIN, after_sleep=0.6, name='退出连续战斗')
+        if not self.wait_until(lambda: not self.has_text(contains(CHAIN_BATTLE_TEXT)), time_out=5):
+            self.log_info(f'点了退出但「{CHAIN_BATTLE_TEXT}」还在，可能没点上')
         self.close_popup()

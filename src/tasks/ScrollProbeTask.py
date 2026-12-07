@@ -13,6 +13,9 @@ RESULT_NAME = 'scroll_probe_result.txt'
 
 class ScrollProbeTask(DungeonTask):
 
+    # 探针：测的是「眼前这一页能不能滚动」，不能被外壳先拉回主城，否则测的不是它想测的页
+    start_from_home = False
+
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.name = '滚动测试(只滑不挑战)'
@@ -75,6 +78,9 @@ class ScrollProbeTask(DungeonTask):
             self.send_key('pagedown' if step > 0 else 'pageup', after_sleep=0.2)
 
     def run(self):
+        # 探针结果只保留本轮：lines 是实例属性，同一对象连跑两次会把上一轮的记录
+        # 一起写进结果文件（2026-12-07 全量检查）。
+        self.lines = []
         try:
             self.probe()
         except Exception as error:

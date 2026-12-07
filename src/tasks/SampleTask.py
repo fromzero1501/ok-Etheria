@@ -186,6 +186,7 @@ class SampleTask(EtheriaOneTimeTask, BaseEtheriaTask):
         try:
             self.capture()
         except TaskDisabledException:
+            raise
             self.log_info('采样被手动停止')
         except Exception as e:
             self.record_failure(e)

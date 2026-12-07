@@ -135,6 +135,7 @@ BOSS_GONE_RE = re.compile(r'首领已失效|已被击杀|BOSS\s*不存在|异象
 
 # 点「挑战」后等编队页：总等待与「先给 4 秒再判是否还停在协战页」的宽限
 LINEUP_GRACE = 2.5  # 点完「挑战」到编队页出现通常 1~2 秒，2.5 秒还没动静就复读确认
+LINEUP_HARD_WAIT = 120.0     # 等编队页的硬上限：既不回协战也不进编队时，不能无限等（S30）
 LINEUP_MARKERS = ('可上阵人数', '助战上阵', '快捷战斗', '快速战斗', '选择编队', '波次', '今日特化')
 LINEUP_BACK_POINT = (0.069, 0.052)       # 编队页左上返回箭头（别用结算页的空白落点，会点到角色卡）
 PRESET_ICON_X = 0.943
@@ -201,10 +202,15 @@ HISTORY_FILE = 'battle_history.jsonl'
 
 
 class BossInterrupted(CannotFindException):
+    takeover = True          # 玩家一动鼠标/键盘就停本轮（BD2 默认行为）
     """选预设途中被打断：boss 被杀掉或配对超时，已经回到 boss 选择页。"""
 
 
 class DungeonTask(EtheriaOneTimeTask, BaseEtheriaTask):
+
+    # 业务接入框架（YES-BD2 外壳类属性）：协战开打前回到主城，别从上一次留下的半路页开始
+    start_from_home = True
+    frozen_retry = False
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -261,6 +267,7 @@ class DungeonTask(EtheriaOneTimeTask, BaseEtheriaTask):
         try:
             self.do_run()
         except TaskDisabledException:
+            raise
             self.log_info('任务被手动停止')
         except Exception as e:
             self.record_failure(e)
@@ -319,7 +326,7 @@ class DungeonTask(EtheriaOneTimeTask, BaseEtheriaTask):
             self.click_rel(RECORD_BACK_POINT[0], RECORD_BACK_POINT[1], after_sleep=0.8, name='退回活动页')
         if not self.has_text(contains('异象通行证')):
             raise CannotFindException('没退到「超异象狂潮」页，读不到「异象通行证」入口')
-        self.click_rel(PASS_ENTRY_POINT[0], PASS_ENTRY_POINT[1], after_sleep=1.0, name='异象通行证')
+        self.click_rel(PASS_ENTRY_POINT[0], PASS_ENTRY_POINT[1], after_sleep=0.4, name='异象通行证')
         if not self.wait_screen(('一键领取', '讨伐奖励', '讨伐任务'), time_out=8):
             raise CannotFindException('点了「异象通行证」没进通行证页')
         total = 0
@@ -364,6 +371,7 @@ class DungeonTask(EtheriaOneTimeTask, BaseEtheriaTask):
         return claimed
 
     def do_run(self):
+        self.stage(type(self).__name__ + ' · 开始')
         dungeon = str(self.config.get(CONF_DUNGEON, '超异象狂潮')).strip()
         tab = str(self.config.get(CONF_TAB, '限时活动')).strip()
         target = int(self.config.get(CONF_COOP_TARGET, 40) or 40)
@@ -389,7 +397,7 @@ class DungeonTask(EtheriaOneTimeTask, BaseEtheriaTask):
             rounds = max(0, target - start_coop)
             self.log_info(f'今日协战已 {start_coop} 次，目标 {target} 次 → 本次打 {rounds} 场')
         if rounds <= 0:
-            self.log_info(f'今日协战已达目标（{start_coop} ≥ {target}），无需再打')
+            self.done_already(f'今日协战已达目标（{start_coop} ≥ {target}），无需再打')
             return
 
         finished = 0
@@ -461,7 +469,7 @@ class DungeonTask(EtheriaOneTimeTask, BaseEtheriaTask):
                     break
                 self.log_info(f'换下一个 boss 继续（连续失败 {failure_streak}/3）')
                 self.back_to_coop_page()
-                self.sleep(3.0)
+                self.sleep(0.5)  # back_to_coop_page 已确认回到协战页，这里只留转场
                 continue
 
         self.log_info(f'任务结束：完成 {finished}/{rounds} 场')
@@ -725,10 +733,10 @@ class DungeonTask(EtheriaOneTimeTask, BaseEtheriaTask):
             point = STAMINA_MINUS
             source = '没找到按钮，用兜底点'
         self.log_info(f'买体力：点击右上角减号（当前 {before}）｜落点 ({point[0]:.3f}, {point[1]:.3f})，{source}')
-        self.click_rel(point[0], point[1], after_sleep=1.5, name='体力减号')
+        self.click_rel(point[0], point[1], after_sleep=0.4, name='体力减号')
         if point != STAMINA_MINUS and not self.wait_screen(REFILL_PANEL_TEXTS, time_out=8):
             self.log_warning(f'点 {point} 没弹出面板，换兜底点 {STAMINA_MINUS} 再点一次')
-            self.click_rel(*STAMINA_MINUS, after_sleep=1.5, name='体力减号(兜底点)')
+            self.click_rel(*STAMINA_MINUS, after_sleep=0.4, name='体力减号(兜底点)')
         if not self.wait_screen(REFILL_PANEL_TEXTS, time_out=8):
             self.dump_texts('点减号后没看到异常值清理面板')
             return False
@@ -740,9 +748,9 @@ class DungeonTask(EtheriaOneTimeTask, BaseEtheriaTask):
             confirm = box
             break
         if confirm:
-            self.click(confirm, after_sleep=1.5, name='确定清空异常值')
+            self.click(confirm, after_sleep=0.4, name='确定清空异常值')
         else:
-            self.click_rel(0.50, 0.726, after_sleep=1.5, name='确定(坐标兜底)')
+            self.click_rel(0.50, 0.726, after_sleep=0.4, name='确定(坐标兜底)')
 
         for _ in range(10):
             self.sleep(0.5)
@@ -904,7 +912,7 @@ class DungeonTask(EtheriaOneTimeTask, BaseEtheriaTask):
             if not moved:
                 # 两边都滚不动：列表本身不足一屏，别空转
                 self.log_info('两个方向都滚不动，列表没得翻，停 1 秒再从头点')
-                self.sleep(1.0)
+                self.sleep(0.3)
             self.log_info(f'第 {leg} 程往{side}点了 {checked} 个位置，反向往{"上" if direction < 0 else "下"}继续')
         raise TaskDisabledException('用户已停止')
 
@@ -1210,86 +1218,23 @@ class DungeonTask(EtheriaOneTimeTask, BaseEtheriaTask):
         self.sleep(0.3)
         self.log_info(f'真实拖拽 {"上滑(往后翻)" if direction > 0 else "下滑(往前翻)"}')
 
-    def wheel_env(self):
-        """滚轮没生效时的现场：谁在前台、光标在哪、光标底下是谁。
-
-        2026-12-06 真机：一次运行里滚轮连滚 40/80/120 格列表纹丝不动，
-        日志只有「列表都没动」，判不出是前台掉了、光标没落在列表上，还是窗口认错。
-        """
-        try:
-            import win32gui
-        except Exception:
-            return '（win32gui 不可用）'
-        parts = []
-        try:
-            import ctypes
-            foreground = ctypes.windll.user32.GetForegroundWindow()
-            parts.append(f'前台=0x{foreground:X}({win32gui.GetClassName(foreground)})')
-            point = ctypes.wintypes.POINT()
-            ctypes.windll.user32.GetCursorPos(ctypes.byref(point))
-            parts.append(f'光标=({point.x},{point.y})')
-            under = ctypes.windll.user32.WindowFromPoint(point)
-            parts.append(f'光标下=0x{under:X}({win32gui.GetClassName(under)})')
-            hwnd = self._game_hwnd()
-            parts.append(f'游戏窗口=0x{hwnd:X}' if hwnd else '游戏窗口=未知（没找到 UnrealWindow）')
-        except Exception as error:
-            parts.append(f'取现场失败（{error!r}）')
-        return ' '.join(parts)
-
     def wheel_real(self, clicks):
-        """物理滚轮：先激活窗口，再把光标移到列表中心滚，最后把光标放回。"""
-        try:
-            from pynput.mouse import Controller
-        except TaskDisabledException:
-            raise
-        except Exception as error:
-            self.log_info(f'物理滚轮不可用（{error!r}）')
-            return False
-        screen_x, screen_y = self.list_point()
-        mouse = Controller()
-        old = mouse.position
-        try:
-            self.clear_pressed()  # 光标要跳了，先确保没有残留的按下态（否则这一跳就是拖拽）
-            mouse.position = (screen_x, screen_y)
-            self.sleep(0.08)
-            # 一次滚 N 格 = 连发 N 个单格事件（游戏只认单刻度；一次塞一个大 delta 会被吞）
-            step = 1 if clicks > 0 else -1
-            for _ in range(abs(int(clicks))):
-                if self.stop_requested():
-                    break
-                mouse.scroll(0, step)
-                self.sleep(WHEEL_NOTCH_GAP)
-            self.sleep(WHEEL_SETTLE)
-        except TaskDisabledException:
-            raise
-        except Exception as error:
-            self.log_info(f'物理滚轮失败（{error!r}）')
-            return False
-        self.log_info(f'物理滚轮 {"向下" if clicks < 0 else "向上"} {abs(clicks)} 格')
-        return True
+        """物理滚轮：往基类 wheel_client_real 转，业务只说「在列表中心滚几格」。
+
+        2026-12-07 下沉：逐格间隔、落点、光标复位原本都写在这里，GrimTask 又写了
+        一份同样的实现；现在碎 sleep 与输入时序只在基类一处。
+        """
+        return self.wheel_client_real(
+            (LIST_SCROLL_X, LIST_SCROLL_Y), clicks,
+            interval=WHEEL_NOTCH_GAP, after_sleep=WHEEL_SETTLE, name='副本列表',
+        )
 
     def wheel_post(self, clicks):
-        """PostMessage 滚轮：不抢焦点，但多数 UE 游戏不认。"""
-        try:
-            import win32con
-            import win32gui
-        except TaskDisabledException:
-            raise
-        except Exception as error:
-            self.log_info(f'消息滚轮不可用（{error!r}）')
-            return False
-        hwnd = self.game_hwnd()
-        if not hwnd:
-            return False
-        screen_x, screen_y = self.list_point()
-        lparam = ((screen_y & 0xFFFF) << 16) | (screen_x & 0xFFFF)
-        delta = -360 if clicks < 0 else 360
-        wparam = ((delta & 0xFFFF) << 16) & 0xFFFFFFFF
-        for _ in range(max(1, abs(clicks) // 3)):
-            win32gui.PostMessage(hwnd, win32con.WM_MOUSEWHEEL, wparam, lparam)
-            self.sleep(0.12)
-        self.log_info(f'消息滚轮 {"向下" if clicks < 0 else "向上"} {abs(clicks)} 格')
-        return True
+        """PostMessage 滚轮：同样交给基类，业务只给落点与节奏。"""
+        return self.wheel_post_real(
+            (LIST_SCROLL_X, LIST_SCROLL_Y), clicks,
+            interval=WHEEL_SETTLE, name='副本列表',
+        )
 
     def drag_list(self, direction=1):
         """在左侧 boss 栏里拖动列表：direction=1 往后翻（手指上滑），-1 往前翻。"""
@@ -1297,8 +1242,8 @@ class DungeonTask(EtheriaOneTimeTask, BaseEtheriaTask):
             y_from, y_to = LIST_DRAG_Y_BOTTOM, LIST_DRAG_Y_TOP
         else:
             y_from, y_to = LIST_DRAG_Y_TOP, LIST_DRAG_Y_BOTTOM
-        self.swipe_relative(LIST_DRAG_X, y_from, LIST_DRAG_X, y_to,
-                            duration=LIST_DRAG_DURATION, settle_time=0.3)
+        self.post_swipe(LIST_DRAG_X, y_from, LIST_DRAG_X, y_to,
+                        duration=LIST_DRAG_DURATION, settle_time=0.3)
         self.log_info(f'列表{"上滑(往后翻)" if direction > 0 else "下滑(往前翻)"}')
 
     def ensure_foreground(self):
@@ -1445,13 +1390,8 @@ class DungeonTask(EtheriaOneTimeTask, BaseEtheriaTask):
 
     def find_card(self, dungeon, time_out):
         """在当前页签里按名字找副本卡片；找不到返回 None，交给调用方决定要不要切页签。"""
-        deadline = time.time() + max(1.0, time_out)
-        while time.time() < deadline:
-            card = self.find_text(contains(dungeon))
-            if card is not None:
-                return card
-            self.sleep(0.5)
-        return None
+        return self.wait_value(lambda: self.find_text(contains(dungeon)),
+                               time_out=max(1.0, time_out), poll=0.5, label=f'副本卡「{dungeon}」')
 
     def enter_dungeon(self, dungeon, tab):
         if self.on_coop_page():
@@ -1469,34 +1409,31 @@ class DungeonTask(EtheriaOneTimeTask, BaseEtheriaTask):
         # 2026-12-06 实测 8 种后台写法全被拖走，只有前台真实鼠标能进，所以这里走 tap_real。
         art_x = card.x / self.width
         art_y = max(0.2, (card.y - 110) / self.height)      # 卡片画面中部，避开标题文字
-        self.tap_real(art_x, art_y, after_sleep=1.0, name=f'进入副本 {dungeon}（画面区）')
+        self.tap_real(art_x, art_y, after_sleep=0.4, name=f'进入副本 {dungeon}（画面区）')
         if not self.wait_dungeon_home(time_out=10):
             # 兜底：再点一次，这次点标题框中心；两次都是前台物理点击
-            self.tap_box_real(card, after_sleep=1.2, name=f'再点一次副本 {dungeon}（标题）')
+            self.tap_box_real(card, after_sleep=0.4, name=f'再点一次副本 {dungeon}（标题）')
             self.wait_dungeon_home(time_out=10)
         start_box = self.find_text(exact('开始'))
         if start_box:
-            self.click(start_box, after_sleep=2.0, name='开始')
+            self.click(start_box, after_sleep=0.5, name='开始')
         if not self.wait_screen(('追查异象', '世界发现'), time_out=25):
             self.dump_texts('进副本失败，当前屏幕文本')
             raise CannotFindException('没有进入协战页（未看到「追查异象」）')
 
     def wait_dungeon_home(self, time_out=10):
         """等副本首页出现（「开始」大按钮或商店/战绩入口），或已经进到协战页。"""
-        deadline = time.time() + max(2.0, time_out)
-        while time.time() < deadline:
+        def on_home():
             names = self.screen_texts()      # 一次读屏判三种首页特征
-            if any(name.strip() == '开始' or '商店' in name or '追查异象' in name for name in names):
-                return True
-            self.sleep(0.4)
-        return False
+            return any(name.strip() == '开始' or '商店' in name or '追查异象' in name for name in names)
+        return bool(self.wait_value(on_home, time_out=max(2.0, time_out), poll=0.4, label='副本首页'))
 
     def open_challenge(self):
         if self.on_coop_page():
             return
         if self.has_any(TABS, TAB_AREA):
             return
-        self.click_text(exact('挑战'), area=BOTTOM_NAV, time_out=10, after_sleep=1.5, name='底栏挑战')
+        self.click_text(exact('挑战'), area=BOTTOM_NAV, time_out=10, after_sleep=0.4, name='底栏挑战')
         if not self.wait_screen(TABS, time_out=15, area=TAB_AREA):
             raise CannotFindException('点击「挑战」后没看到挑战页签')
 
@@ -1505,7 +1442,7 @@ class DungeonTask(EtheriaOneTimeTask, BaseEtheriaTask):
             return
         box = self.find_text(exact(tab), TAB_AREA)
         if box:
-            self.click(box, after_sleep=1.2, name=f'页签 {tab}')
+            self.click(box, after_sleep=0.4, name=f'页签 {tab}')
 
     def open_lineup(self):
         """点「挑战」进编队，一直等到真的看见编队页（不看总时长，也不乱点）。
@@ -1524,9 +1461,7 @@ class DungeonTask(EtheriaOneTimeTask, BaseEtheriaTask):
         stale = 0
         waited = 0.0
         self.click_text(exact('挑战'), area=RIGHT_BOTTOM, time_out=10, after_sleep=0.8, name='挑战')
-        while True:
-            if self.stop_requested():
-                raise TaskDisabledException()
+        while not self.stop_requested():
             names = self.screen_texts()      # 一次读屏判「进了编队 / boss 没了 / 还在协战页」
             if any(t in name for t in LINEUP_MARKERS for name in names):
                 elapsed = time.time() - start
@@ -1540,7 +1475,7 @@ class DungeonTask(EtheriaOneTimeTask, BaseEtheriaTask):
             if on_coop and elapsed > LINEUP_GRACE and retried < 2:
                 retried += 1
                 self.click_text(exact('挑战'), area=RIGHT_BOTTOM, time_out=5,
-                                after_sleep=1.0, name=f'补点挑战({retried})')
+                                after_sleep=0.4, name=f'补点挑战({retried})')
                 continue
             if on_coop and elapsed > LINEUP_GRACE and retried >= 2:
                 # 复读确认：真的还在协战页就别干等（boss 被击杀退回列表时，用户看到的就是「卡很久」）。
@@ -1550,6 +1485,9 @@ class DungeonTask(EtheriaOneTimeTask, BaseEtheriaTask):
                         raise CannotFindException('两次复读都还停在协战页，boss 已消失')
                 else:
                     stale = 0
+            if elapsed >= LINEUP_HARD_WAIT:
+                raise CannotFindException(
+                    f'等编队页超过 {LINEUP_HARD_WAIT:.0f} 秒，最后停在不认识的画面（既不是协战页也不是编队页）')
             if elapsed - waited >= 5.0:
                 waited = elapsed
                 self.log_info(f'编队页还没出来（已 {elapsed:.0f} 秒），画面判不出在哪，继续等（不乱点）')
@@ -1566,18 +1504,10 @@ class DungeonTask(EtheriaOneTimeTask, BaseEtheriaTask):
         又滚动了一下，又点了一次使用」。实测面板要 1.5~2 秒才出，旧代码 0.45 秒就去找卡。
         现在顺手把这一帧的卡直接交给 find_preset，省一次面板 OCR。
         """
-        deadline = time.time() + time_out
-        while time.time() < deadline:
-            # 先用窄带判面板在不在（约 0.12 秒），别拿整屏 OCR 去试探——
-            # 面板滑入的那 1.5~2 秒里整屏读一次 0.6 秒，白烧两三遍。
-            if not self.preset_panel_open():
-                self.sleep(PRESET_READY_POLL)
-                continue
-            boxes = self.preset_boxes()
-            if boxes:
-                return boxes
-            self.sleep(PRESET_READY_POLL)
-        return []
+        boxes = self.wait_until(
+            lambda: self.preset_boxes() if self.preset_panel_open() else None,
+            time_out=time_out, settle_time=0)
+        return boxes or []
 
     def preset_popup_open(self):
         """中央那句「该预设中的配装已被其他角色装备，是否继续使用」在不在。
@@ -1613,8 +1543,8 @@ class DungeonTask(EtheriaOneTimeTask, BaseEtheriaTask):
         self.log_info(f'拖动预设栏（{why}）：({PRESET_DRAG_X:.2f},{y_from:.2f})→'
                       f'({PRESET_DRAG_X:.2f},{y_to:.2f})，{PRESET_DRAG_DURATION} 秒')
         self.clear_pressed()  # 自己这一拖之前，先把上一枪可能残留的按下态清掉
-        self.swipe_relative(PRESET_DRAG_X, y_from, PRESET_DRAG_X, y_to,
-                            duration=PRESET_DRAG_DURATION, settle_time=0.3)
+        self.post_swipe(PRESET_DRAG_X, y_from, PRESET_DRAG_X, y_to,
+                        duration=PRESET_DRAG_DURATION, settle_time=0.3)
 
     def scroll_presets(self, direction=1, boxes=None, why='翻页'):
         """拖动预设栏；返回预设列表内容是否变化。boxes 传进来就不再多读一次屏。
@@ -1776,7 +1706,7 @@ class DungeonTask(EtheriaOneTimeTask, BaseEtheriaTask):
         （补的那一枪可能落在别的卡上）；②每轮整屏 OCR 约 0.6 秒，实际要 2~3 轮。
         """
         start = time.time()
-        while True:
+        while not self.stop_requested():
             if self.preset_popup_open():
                 self.click_popup_confirm('配装冲突确认')
                 self.log_info('点了配装冲突弹窗的「确定」')
@@ -1792,6 +1722,7 @@ class DungeonTask(EtheriaOneTimeTask, BaseEtheriaTask):
                 return False
             self.sleep(0.12)
 
+        return False
     def wait_preset_popup_gone(self, time_out=3.0):
         """「是否继续使用？」弹窗消失才算套用生效——不信点击返回值，信屏幕（只读中间那一条）。"""
         deadline = time.time() + time_out
@@ -1881,9 +1812,7 @@ class DungeonTask(EtheriaOneTimeTask, BaseEtheriaTask):
         """
         tries = 0
         quiet = 0
-        while True:
-            if self.stop_requested():
-                raise TaskDisabledException()
+        while not self.stop_requested() and tries < 12:
             self.invalidate_ocr()
             names = self.screen_texts()
             if any(('追查异象' in n) or ('世界发现' in n) for n in names):
@@ -1891,10 +1820,14 @@ class DungeonTask(EtheriaOneTimeTask, BaseEtheriaTask):
                     self.log_info(f'结算页点了 {tries} 下，回到协战页')
                 return
             if any(t in n for t in LINEUP_MARKERS for n in names):
-                self.click_rel(LINEUP_BACK_POINT[0], LINEUP_BACK_POINT[1], after_sleep=0.8,
+                self.click_rel(LINEUP_BACK_POINT[0], LINEUP_BACK_POINT[1], after_sleep=0.4,
                                name=f'离开编队页({tries + 1}，点左上返回)')
                 tries += 1
-                self.sleep(1.0)
+                # 点完等「编队页标记消失」，不再固定睡 1.3 秒：下一页通常 0.3 秒就出来，
+                # 卡在转场时又能白等满 3 秒（判据优先于时长）。
+                self.wait_until(
+                    lambda: not any(t in n for t in LINEUP_MARKERS for n in self.screen_texts()),
+                    time_out=3.0, settle_time=0)
                 continue
             box = self.find_text(contains('点击空白处返回'))
             on_result = any(m in n for m in RESULT_MARKERS for n in names)
@@ -1910,7 +1843,10 @@ class DungeonTask(EtheriaOneTimeTask, BaseEtheriaTask):
                 quiet += 1
                 if quiet % 5 == 1:
                     self.log_info('判不出当前页面（既不是编队也不是结算），先等一下，一下都不点')
-                self.sleep(0.8)
+                self.sleep(0.4)
                 continue
-            self.sleep(1.0)
+            self.sleep(0.5)
 
+
+        if tries >= 12:
+            self.log_warning(f'回主页点了 {tries} 次还没有回主页，本轮先收工（S50）')

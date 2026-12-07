@@ -60,6 +60,12 @@ CLAIM_WAIT = 8.0
 
 
 class ChakuTask(EtheriaOneTimeTask, BaseEtheriaTask):
+    takeover = True          # 玩家一动鼠标/键盘就停本轮（BD2 默认行为）
+    failure_retry = 1        # 领奖类幂等
+
+    # 业务接入框架（YES-BD2 外壳类属性）：纯领取：冻死重来只是重新点一遍，不会重复消耗
+    start_from_home = True
+    frozen_retry = True
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -86,6 +92,7 @@ class ChakuTask(EtheriaOneTimeTask, BaseEtheriaTask):
             self.log_error('助理小恰任务异常结束', error)
 
     def do_run(self):
+        self.stage(type(self).__name__ + ' · 开始')
         self.go_to_main()
         self.open_panel()
         claimed = self.claim()
@@ -147,8 +154,8 @@ class ChakuTask(EtheriaOneTimeTask, BaseEtheriaTask):
             return False
         self.log_info(f'一键领取按钮粉色占比 {ratio:.2f}（阈值 {PINK_RATIO_MIN}）')
         if ratio < PINK_RATIO_MIN:
-            self.log_info('按钮是灰的：今天没有可领取的奖励，跳过')
-            return False
+            # 「今天没有可领」不是「这个任务坏了」：账本要记成跳过，别记成失败（YES-BD2 done_already）
+            return self.done_already('按钮是灰的：今天没有可领取的奖励')
 
         box = self.find_text(contains(PANEL_ANCHOR), area=CLAIM_BTN_AREA)
         if box is not None:

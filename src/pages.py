@@ -47,6 +47,21 @@ PAGE_RESULT = 'result'
 # （pitfall #1，竞技场任务收尾曾因此停在竞技场大厅）
 BOTTOM_NAV_STRICT = (0.0, 0.90, 1.0, 1.0)
 
+# 左下聊天栏 / 世界频道：自由文本源，玩家说什么都可能出现（S55 就是被一句「【巅峰竞技场直播分」
+# 把竞技场大厅判据否掉的）。判页一律不看这块区域的字——它既不能证明是某页，也不能证明不是某页。
+CHAT_AREA = (0.0, 0.86, 0.55, 1.0)
+
+
+def box_center_in(box, area, width, height):
+    """框中心是否落在 area（rel 四元组）内；取不到框/尺寸时按「不在」处理。"""
+    try:
+        cx = (float(getattr(box, 'x', 0)) + float(getattr(box, 'width', 0)) / 2.0) / float(width)
+        cy = (float(getattr(box, 'y', 0)) + float(getattr(box, 'height', 0)) / 2.0) / float(height)
+    except Exception:
+        return False
+    x1, y1, x2, y2 = area
+    return x1 <= cx <= x2 and y1 <= cy <= y2
+
 
 class Req:
     """判据的一项：alternatives 里任一命中即满足；给了 area 就只看这个范围内的文字。
@@ -227,6 +242,11 @@ class PageLayer:
         """
         if boxes is None and texts is None:
             boxes = self.ocr() or []
+        if boxes:
+            # 聊天栏里的字不参与判页（正反都不用）：那里是玩家自由发言，出现在哪一页都正常。
+            page_width = float(getattr(self, 'width', 0) or 0) or 1.0
+            page_height = float(getattr(self, 'height', 0) or 0) or 1.0
+            boxes = [b for b in boxes if not box_center_in(b, CHAT_AREA, page_width, page_height)]
         if texts is None:
             texts = [getattr(b, 'name', '') for b in boxes or []]
 

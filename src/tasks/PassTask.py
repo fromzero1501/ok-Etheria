@@ -81,6 +81,12 @@ PAGE_WAIT = 8.0
 
 
 class PassTask(EtheriaOneTimeTask, BaseEtheriaTask):
+    takeover = True          # 玩家一动鼠标/键盘就停本轮（BD2 默认行为）
+    failure_retry = 1        # 领奖类幂等
+
+    # 业务接入框架（YES-BD2 外壳类属性）：纯领取：同上
+    start_from_home = True
+    frozen_retry = True
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -110,6 +116,7 @@ class PassTask(EtheriaOneTimeTask, BaseEtheriaTask):
             self.log_error('通行证任务异常结束', error)
 
     def do_run(self):
+        self.stage(type(self).__name__ + ' · 开始')
         self.go_to_main()
         if not self.open_menu():
             raise CannotFindException('没能打开主城右上角菜单')
@@ -258,12 +265,17 @@ class PassTask(EtheriaOneTimeTask, BaseEtheriaTask):
         return self.has_any(POPUP_HINTS)
 
     def dismiss_popup(self):
+        """点掉奖励弹窗；一次没关掉就补按一次（走 `press_and_confirm`，不手写第二份重试）。"""
         box = self.find_text(contains('点击空白处继续'))
         if box is not None:
-            self.click(box, after_sleep=0.6, name='关奖励弹窗')
+            press = lambda: self.click(box, after_sleep=0.6, name='关奖励弹窗')
         else:
-            self.click_rel(*POPUP_DISMISS_POINT, after_sleep=0.6, name='关奖励弹窗(兜底)')
-        if not self.wait_until(lambda: not self.popup_open(), time_out=3):
+            press = lambda: self.click_rel(*POPUP_DISMISS_POINT, after_sleep=0.6, name='关奖励弹窗(兜底)')
+        reason = self.press_and_confirm(
+            '关奖励弹窗', press, lambda: not self.popup_open(),
+            time_out=3.0, retries=1, poll=0.25,
+            still_before=lambda: self.popup_open())
+        if reason not in ('confirmed', 'confirmed-after-retry', 'late'):
             self.log_warning('奖励弹窗没关掉，继续往下走')
 
     # ---------------- 收尾 ----------------

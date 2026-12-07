@@ -189,9 +189,13 @@ class EtheriaOneTimeTask:
         run_log.add(name, status, self._run_started, note=note)
 
     def _run_guarded(self, *args, **kwargs):
+        # 游戏刚启动、截图管线刚建好时常有一两秒空窗；直接判死会把「还没就绪」说成「未连接」，
+        # 用户看到的就是「点了一键，日志说游戏未连接，其实游戏已经开着」。
         if not self.scene.capture_ready() and not self.executor.connected():
-            self.log_warning('游戏未连接（窗口或进程未找到），本次任务跳过')
-            raise TaskDisabledException('游戏未连接')
+            self.log_info('还没连上游戏，最多等 8 秒（刚启动时窗口/截图就绪要一会儿）')
+            if not self.wait_until(self._game_connected, time_out=8, settle_time=0.5):
+                self.log_warning('游戏未连接（窗口或进程未找到），本次任务跳过')
+                raise TaskDisabledException('游戏未连接')
 
         try:
             frame = self.executor.frame
@@ -209,4 +213,8 @@ class EtheriaOneTimeTask:
             self.executor.interaction.activate()
 
         self.sleep(0.5)
-        return super().run(*args, **kwargs)
+        # 这里原来写的是 `return super().run(*args, **kwargs)`。框架 BaseTask.run 是空实现
+        # （ok_script-3.0.17/ok/task/task.py:1298 `def run(self): pass`），所以那次调用
+        # 从来不会执行业务——业务是各子类 run() 在守卫之后自己调 do_run()。
+        # 保留空调用只会让人以为「守卫包住了业务」，实际守卫只包住「连接检查 + 激活通道」。
+        return None

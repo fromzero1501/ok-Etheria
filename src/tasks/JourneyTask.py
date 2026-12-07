@@ -66,6 +66,12 @@ CLAIM_WAIT = 8.0
 
 
 class JourneyTask(EtheriaOneTimeTask, BaseEtheriaTask):
+    takeover = True          # 玩家一动鼠标/键盘就停本轮（BD2 默认行为）
+    failure_retry = 1        # 领奖类幂等
+
+    # 业务接入框架（YES-BD2 外壳类属性）：纯签到：同上
+    start_from_home = True
+    frozen_retry = True
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -92,6 +98,7 @@ class JourneyTask(EtheriaOneTimeTask, BaseEtheriaTask):
             self.log_error('异界纪行任务异常结束', error)
 
     def do_run(self):
+        self.stage(type(self).__name__ + ' · 开始')
         self.go_to_main()
         self.open_checkin()
         error = None
@@ -108,7 +115,8 @@ class JourneyTask(EtheriaOneTimeTask, BaseEtheriaTask):
         if claimed:
             self.log_info('异界纪行任务结束：今天的签到已领取')
         else:
-            self.log_info('异界纪行任务结束：今天没有可签到的格子（已签过或还没到天数）')
+            # 已签过 / 还没到天数：这一环今天不用做，账本记「跳过」而不是「没做成」
+            self.done_already('今天没有可签到的格子（已签过或还没到天数）')
 
     # ---------------- 认页 ----------------
 
@@ -254,11 +262,13 @@ class JourneyTask(EtheriaOneTimeTask, BaseEtheriaTask):
                 return True
             box = self._box_in(contains(POPUP_CONTINUE), (0.0, 0.0, 1.0, 1.0))
             if box is not None:
-                self.click(box, after_sleep=0.8, name='点击空白处继续')
+                self.click(box, after_sleep=0.3, name='点击空白处继续')
             else:
-                self.click_rel(*POPUP_TIP, after_sleep=0.8, name='关奖励弹窗(坐标)')
+                self.click_rel(*POPUP_TIP, after_sleep=0.3, name='关奖励弹窗(坐标)')
+            # 点完直接等弹窗消失（通常 0.3 秒），不再固定睡 1.1 秒。
+            if self.wait_until(lambda: not self.popup_open(), time_out=2.0, settle_time=0):
+                return True
             self.invalidate_ocr()
-            self.sleep(0.3)
         return not self.popup_open()
 
     # ---------------- 收尾 ----------------
@@ -272,7 +282,7 @@ class JourneyTask(EtheriaOneTimeTask, BaseEtheriaTask):
                 return True
         self.log_warning('点面板外空白没关掉签到浮层，改按 ESC')
         self.send_key('esc')
-        self.sleep(0.8)
+        self.wait_until(lambda: not self.on_checkin(), time_out=2.0, settle_time=0)
         return not self.on_checkin()
 
     def exit_to_main(self):

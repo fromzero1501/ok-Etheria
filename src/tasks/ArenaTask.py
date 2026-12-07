@@ -130,6 +130,23 @@ REWARD_OVERLAY_TEXTS = ('获得物品', '点击空白')     # 领奖后的全屏
 REWARD_BLANK = (0.246, 0.262)
 REWARD_CLOSE_BTN = (0.841, 0.187)
 
+# 右上角「挑战次数」：大厅与选对手页都在同一位置，纯数字、没有文字标签。
+# 实测两帧都把 0 读成「十」（score 0.55 / 0.58），所以 0 要按字形归一化。
+# 整条顶部横带：大厅的次数在右侧靠中间（实测 rel x≈0.744），选对手页的在最右（rel x≈0.952），
+# 窄带只框最右会在大厅读到键位提示「Tab」而读不到数字（2026-12-06 21:51 日志实证）。
+FIGHT_COUNT_AREA = (0.000, 0.005, 1.000, 0.100)
+FIGHT_COUNT_ZERO_TEXT = ('十', 'O', 'o')
+
+# 选对手页左上角的返回是纯图标（无文字），take('返回') 根本找不到出口，必须按坐标点。
+LOBBY_BACK_BTN = (0.035, 0.050)
+
+# 浮层「挑战」与对手卡列表都带入场滑动动画；动画中间帧的坐标不是最终落点
+# （实测同一次运行里「挑战」从 x=734 移到 x=476，差 258 px，第一次点空还压在卡片上把人拖了一下）。
+# 连续两次读数中心差 <= STABLE_PX 才认稳定。
+STABLE_PX = 8
+STABLE_TRIES = 5
+STABLE_GAP = 0.3
+
 # 开关判定的亮度差（白底选中 vs 深色未选）
 SWITCH_DELTA = 40.0
 
@@ -140,7 +157,16 @@ REFRESH_LIMIT = 5
 FIGHT_ATTEMPTS = 2
 
 
+class OutOfAttempts(CannotFindException):
+    takeover = True          # 玩家一动鼠标/键盘就停本轮（BD2 默认行为）
+    """右上角挑战次数已为 0：不是错误，是正常收工信号。"""
+
+
 class ArenaTask(EtheriaOneTimeTask, BaseEtheriaTask, PageLayer):
+
+    # 业务接入框架（YES-BD2 外壳类属性）：同上：从主城进竞技之域
+    start_from_home = True
+    frozen_retry = False
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -175,6 +201,7 @@ class ArenaTask(EtheriaOneTimeTask, BaseEtheriaTask, PageLayer):
         try:
             self.do_run()
         except TaskDisabledException:
+            raise
             self.log_info('任务被手动停止')
         except Exception as e:
             self.record_failure(e)
@@ -183,6 +210,7 @@ class ArenaTask(EtheriaOneTimeTask, BaseEtheriaTask, PageLayer):
             self.pin_game_top(False)
 
     def do_run(self):
+        self.stage(type(self).__name__ + ' · 开始')
         rounds = int(self.config.get(CONF_ROUNDS, 5) or 5)
         index = int(self.config.get(CONF_OPPONENT, 2) or 2)
         timeout = float(self.config.get(CONF_TIMEOUT, 600) or 600)
@@ -197,13 +225,23 @@ class ArenaTask(EtheriaOneTimeTask, BaseEtheriaTask, PageLayer):
         refresh_left = REFRESH_LIMIT
         played = 0
         while played < rounds and not self.exit_is_set():
+            left = self.read_fight_count()
+            if left == 0:
+                self.log_info('右上角战斗次数已经为 0，停止挑战（接下来只领奖励）')
+                break
+            if left is not None:
+                self.log_info(f'右上角剩余战斗次数：{left}')
             key = self.page_key()
             self.log_info(f'第 {played + 1}/{rounds} 场：当前页「{self.page_name(key)}」')
             if key != PAGE_OPPONENT_LIST:
                 self.open_opponent_list()
             refresh_left = self.read_refresh_left(refresh_left)
 
-            win = self.play_one(index, timeout)
+            try:
+                win = self.play_one(index, timeout)
+            except OutOfAttempts as err:
+                self.log_info(f'{err}，结束挑战（接下来只领奖励）')
+                break
             played += 1
             self.log_info(f'第 {played}/{rounds} 场结束：{"胜利" if win else "失败"}')
 
@@ -235,7 +273,7 @@ class ArenaTask(EtheriaOneTimeTask, BaseEtheriaTask, PageLayer):
             page = PAGES.get(key)
             if page is None or '返回' not in page.exits:
                 break
-            if not self.take('返回', src=key, after_sleep=1.8):
+            if not self.take('返回', src=key, after_sleep=0.4):
                 self.log_warning(f'点「{page.name}」的返回没回上一页，改用 go_to_main 兜底')
                 break
         return self.go_to_main(time_out=time_out)
@@ -269,6 +307,130 @@ class ArenaTask(EtheriaOneTimeTask, BaseEtheriaTask, PageLayer):
             return
         self.dump_texts('进选对手页失败，当前屏幕文本')
         raise CannotFindException('没有进入选择挑战对手页')
+
+    def _stable_box(self, finder, what):
+        """等动画停稳再取框：走基类 `consensus_box`（YES-BD2 的多点共识）。
+
+        比旧版「连续两次读数差 ≤8 px」严格：6 帧里至少 5 帧落在同一簇、且最后 3 帧
+        都在簇内。旧判据会被「恰好两次读数相同」骗过去——浮层从 x=734 滑到 476 的
+        过程中间，常常正好有一对相邻读数差在 8 px 内（S46 就是这么点偏的）。
+        一直动就按最后一次读数走，与旧行为一致。
+        """
+        seen = []
+
+        def look():
+            box = finder()
+            if box is not None:
+                seen.append(box)
+            return box
+
+        result = self.consensus_box(look, label=what)
+        if result and seen:
+            return seen[-1]
+        if seen:
+            self.log_warning(f'{what}一直没停稳，按最后一次读数点')
+            return seen[-1]
+        return None
+
+    def challenge_area(self, box):
+        """以已知的「挑战」框为中心，取整屏 1/8 面积的一块区域（比例同屏幕，贴边则内收）。
+
+        为什么要限制在这块：六帧共识每帧一次 OCR，整屏 0.58 s；只读 1/8 面积是 0.14 s，
+        六帧从 4.77 s 降到 2.16 s（2026-12-07 实测 1412x794）。
+        """
+        width_px = float(self.width) * self.CHALLENGE_AREA_SCALE
+        height_px = float(self.height) * self.CHALLENGE_AREA_SCALE
+        center_x = float(box.x) + float(box.width) / 2.0
+        center_y = float(box.y) + float(box.height) / 2.0
+        left = min(max(0.0, center_x - width_px / 2.0), float(self.width) - width_px)
+        top = min(max(0.0, center_y - height_px / 2.0), float(self.height) - height_px)
+        return (left / self.width, top / self.height,
+                (left + width_px) / self.width, (top + height_px) / self.height)
+
+    def stable_challenge_box(self, hint=None):
+        """浮层「挑战」的稳定框；一次都没读到返回 None。
+
+        hint 已知时只在这块 1/8 区域里做六帧共识（判据不变，只换读数范围）。
+        区域读空时先用**单帧整屏**确认一次：整屏也读不到才算浮层已关（返回 None）；
+        整屏读得到说明区域没框住（列表被拖动等），退回整屏六帧慢路径，不丢可靠度。
+        """
+        if hint is None:
+            return self._stable_box(lambda: self.find_text(exact('挑战')), '浮层「挑战」')
+        area = self.challenge_area(hint)
+        box = self._stable_box(lambda: self.find_text(exact('挑战'), area=area, reread=False),
+                               '浮层「挑战」')
+        if box is not None:
+            return box
+        whole = self.find_text(exact('挑战'))
+        if whole is None:
+            return None
+        self.log_warning(f'浮层「挑战」超出 1/8 区域（整屏实测({whole.x:.0f},{whole.y:.0f})），退回整屏共识')
+        return self._stable_box(lambda: self.find_text(exact('挑战')), '浮层「挑战」')
+
+    def stable_opponent_x(self, index):
+        """等对手卡列表停稳再取第 index 张卡的实测 x；读不全就重读，最后才退回固定坐标。"""
+        prev = None
+        seen = 0
+        for attempt in range(1, STABLE_TRIES + 1):
+            boxes = self.ocr(box=self.box_of_screen(*OPPONENT_LABEL_AREA),
+                             match=contains('胜利积分')) or []
+            boxes = sorted(boxes, key=lambda b: b.x)
+            seen = len(boxes)
+            if seen < index:
+                self.log_warning(f'第 {attempt} 次只测到 {seen} 个对手卡标签（要第 {index} 张），重读')
+                self.invalidate_ocr()
+                self.sleep(STABLE_GAP)
+                continue
+            box = boxes[index - 1]
+            x = (box.x + box.width / 2.0) / self.width
+            if prev is not None and abs(x - prev) * self.width <= STABLE_PX:
+                self.log_info(f'第 {index} 张对手卡实测中心 x={x:.3f}（共测到 {seen} 张，位置已稳定）')
+                return x
+            if prev is not None:
+                self.log_info(f'对手卡列表还在滑（{prev:.3f} → {x:.3f}），等它停稳')
+            prev = x
+            self.invalidate_ocr()
+            self.sleep(STABLE_GAP)
+        if prev is not None:
+            self.log_warning(f'对手卡位置一直不稳，按最后一次实测 x={prev:.3f} 点')
+            return prev
+        self.log_warning(f'始终测不到第 {index} 张对手卡标签，退回固定坐标')
+        return OPPONENT_X[index - 1]
+
+    def read_fight_count(self):
+        """右上角剩余挑战次数；读不到返回 None（不阻断流程）。
+
+        顶部横带上还有钻石总数（21075 这类 5 位数）与键位提示（Tab），
+        「0」又常被 OCR 读成「十」，所以按 x 从右往左取第一个 1–2 位数字，再退「十」。
+        """
+        boxes = list(self.ocr(box=self.box_of_screen(*FIGHT_COUNT_AREA)) or [])
+        boxes.sort(key=lambda b: -(b.x + b.width / 2.0))
+        for box in boxes:
+            token = (box.name or '').strip()
+            # OCR 会把数字和紧挨着的键位小图标连成一个 token（实测 '0--'、'0 --'、'0-'），
+            # 也会把钻石总数读成 '21785'，所以只取 token 里的数字串，且限 1–2 位、token 本身别太长。
+            lead = re.match(r'^[^0-9]*(\d+)', token)
+            if lead and len(lead.group(1)) <= 2:
+                return int(lead.group(1))
+        for box in boxes:
+            token = (box.name or '').strip()
+            if token in FIGHT_COUNT_ZERO_TEXT:
+                return 0
+        texts = [(b.name or '').strip() for b in boxes]
+        if texts:
+            self.log_info(f'右上角战斗次数读不出数字：{texts}')
+        return None
+
+    def back_to_lobby(self):
+        """从选对手页回竞技场大厅；左上返回是纯图标，take('返回') 拿不到出口。"""
+        if self.page_key() == PAGE_ARENA_LOBBY:
+            return True
+        for attempt in range(1, 4):
+            self.click_rel(*LOBBY_BACK_BTN, after_sleep=0.4, name=f'选对手页返回大厅{attempt}')
+            if self.wait_until(lambda: self.page_key() == PAGE_ARENA_LOBBY, time_out=8):
+                return True
+            self.log_warning(f'第 {attempt} 次点左上返回后仍不在竞技场大厅（当前「{self.page_name()}」）')
+        return False
 
     def opponent_card_x(self, index):
         """按当前屏实测的「胜利积分」标签算第 index 张卡中心 x。
@@ -310,10 +472,12 @@ class ArenaTask(EtheriaOneTimeTask, BaseEtheriaTask, PageLayer):
         浮层偶尔点一次不出来（合成点击在游戏里可能被吞），所以 POPUP_WAIT 秒内没看到
         「防守阵容」就再点一次同一张卡，最多重试 POPUP_RETRY 次。
         """
+        if self.read_fight_count() == 0:
+            raise OutOfAttempts('右上角挑战次数已为 0，不再选对手')
         for attempt in range(POPUP_RETRY + 1):
             # 每轮都重新实测卡位：合成点击偶尔被游戏当成拖动，列表会横向位移，
             # 按写死的 x 点下去就落空（实测不到才退回固定坐标）。
-            x = self.opponent_card_x(index)
+            x = self.stable_opponent_x(index)
             label = f'对手卡 {index}' if attempt == 0 else f'对手卡 {index}(重试)'
             if CARD_FOREGROUND_CLICK:
                 # 前台物理点击：激活窗口 + 真实按下/抬起。合成点击在窗口失焦时会被引擎
@@ -332,16 +496,72 @@ class ArenaTask(EtheriaOneTimeTask, BaseEtheriaTask, PageLayer):
             self.dump_texts('对手浮层没出来，当前屏幕文本')
             raise CannotFindException(f'点第 {index} 张对手卡后没有弹出防守阵容浮层')
 
-        # 浮层里的「挑战」按锚点实测；找不到才退精确匹配全屏，最后才用写死坐标。
-        # 这一下用普通合成点击：用户 2026-12-06 明确「只有卡片才需要前台点击」。
-        area = self.popup_area_from_anchor()
-        box = self.find_text(exact('挑战'), area=area) if area else None
-        if box is None:
-            box = self.find_text(exact('挑战'))
-        if box:
-            self.click(box, after_sleep=1.5, name='浮层 挑战')
+        self.click_popup_challenge()
+
+    # 浮层「挑战」的定位与点击。
+    # 用户 2026-12-06：「可能是因为这个挑战偏左，把这个挑战的判定区域搞大一点」。
+    # 实测（m02240 帧 1412x794）：浮层跟着被点卡片左右移，「挑战」曾出现在 x=473（列表被拖左后）与 x≈734（未拖时）两个位置，
+    # 所以区域限定没意义，直接全屏精确匹配（选对手页上只有浮层里有这两个字）。
+    # 点完必须确认真的进了战斗准备页；合成点击被吞就重点，第二轮起改前台物理点击。
+    # 用户 2026-12-06：「这个挑战点完过一秒要判断挑战有没有消失，消失了才是点到了，否则就再继续点，一直循环，直到挑战消失」。
+    # 判据换成「浮层有没有消失」，而不是「有没有进准备页」：准备页要过加载（已放宽到 30 秒），
+    # 浮层却是点完就关；1 秒判浮层消失能立刻知道这一点到底点到没有，不用在盲等加载期间叠加下一次点击。
+    POPUP_GONE_WAIT = 1.0
+    POPUP_GONE_POLL = 0.25
+    # 「一直循环」的防呆上限（正常 1–2 次就消失），不是业务上限；到顶会 dump 全屏文本再报错。
+    POPUP_CHALLENGE_TRIES = 3
+    # 用户 2026-12-06：「在「进入战斗」和「结算退出」这两个需要加载的地方，把判时改成 30 秒」。
+    LOAD_WAIT = 30.0
+    PREP_AREA = (0.0, 0.60, 0.85, 0.90)
+    # 浮层「挑战」的共识只读它周围一块：面积取整屏的 1/8（用户口径 2026-12-07：
+    # 「区域不能太小，差不多 1/8 个屏幕大」），保持屏幕宽高比 → 1412x794 上 499x280。
+    # 实测单帧 OCR：整屏 0.58 s、1/8 区域 0.14 s；六帧共识 4.77 s → 2.16 s。
+    CHALLENGE_AREA_SCALE = 0.3536          # sqrt(0.125)：面积 1/8，长宽各 0.354
+
+    def _popup_challenge_gone(self):
+        """轮询「挑战」是否消失：消失=点进去了，到上限仍未消失=按钮是灰的/没反应。"""
+        return bool(self.wait_until(
+            lambda: self.find_text(exact('挑战')) is None,
+            time_out=self.POPUP_GONE_WAIT, settle_time=0))
+
+    def click_popup_challenge(self):
+        """点浮层底部「挑战」；点完 1 秒判浮层是否消失，没消失就再点，一直循环到消失。"""
+        # 浮层刚由 wait_until 判过出现，这一读命中 OCR 缓存（几乎不花时间），
+        # 拿它的位置圈出 1/8 区域，后面的六帧共识只在这块里读。
+        hint = self.find_text(exact('挑战'))
+        for attempt in range(1, self.POPUP_CHALLENGE_TRIES + 1):
+            if self.stop_requested():
+                raise TaskDisabledException('用户停止')
+            if self.read_fight_count() == 0:
+                # 次数用完时「挑战」是灰的，点多少下都不会有反应——直接收工，别继续点。
+                raise OutOfAttempts('右上角挑战次数已为 0')
+            box = self.stable_challenge_box(hint)   # 1/8 区域六帧共识（hint 缺失/超出才回整屏）
+            if box is None:
+                self.log_info('浮层「挑战」已不在屏幕上（上一次点击已经点出去）')
+                break
+            x = box.x + box.width / 2.0
+            y = box.y + box.height / 2.0
+            name = '浮层 挑战' if attempt == 1 else f'浮层 挑战(重试{attempt - 1})'
+            self.log_info(f'第 {attempt} 次点浮层挑战：全屏实测({x:.0f},{y:.0f})')
+            # 用户 2026-12-06 21:52：「这一下点『挑战』改为前台点击」。
+            # 实测合成点击连 3 次都没生效（21:51 日志：第 1 次 click、第 2/3 次 tap 全部「浮层还在」），
+            # 而前台物理点击在同一条链路上能点出去，所以首击就改物理点击。
+            self.tap_real(x / self.width, y / self.height, after_sleep=0.15, name=name)
+            self.invalidate_ocr()
+            if self._popup_challenge_gone():
+                self.log_info(f'浮层已消失（第 {attempt} 次点击生效）')
+                break
+            self.log_warning(f'点了第 {attempt} 次浮层挑战，{self.POPUP_GONE_WAIT:g} 秒内浮层还在，继续点')
         else:
-            self.click_rel(*POPUP_CHALLENGE, after_sleep=1.5, name='浮层 挑战(兜底)')
+            # 连续几次点不动，最常见的原因是次数用完、按钮变灰（2026-12-06 22:26 实测：
+            # 三次物理点击全部无效，右上角次数为 0）。按正常收工处理，别继续点。
+            self.dump_texts('浮层挑战连点仍未消失，当前屏幕文本')
+            self.log_warning(f'浮层「挑战」点了 {self.POPUP_CHALLENGE_TRIES} 次都没反应，按次数已用完收工')
+            raise OutOfAttempts(f'浮层「挑战」连点 {self.POPUP_CHALLENGE_TRIES} 次都没反应，按次数已用完处理')
+        # 浮层关掉之后才是一个加载点，按用户口径给足 30 秒。
+        if not self.wait_screen(PREP_TEXTS, time_out=self.LOAD_WAIT, area=self.PREP_AREA):
+            self.dump_texts('浮层已关但没进战斗准备页，当前屏幕文本')
+            raise CannotFindException('浮层「挑战」点了但没进战斗准备页')
 
     # ---------------- 战斗 ----------------
 
@@ -351,7 +571,7 @@ class ArenaTask(EtheriaOneTimeTask, BaseEtheriaTask, PageLayer):
             raise CannotFindException(f'开打前不在选对手页（实际「{self.page_name()}」）')
 
         self.pick_opponent(index)
-        if not self.wait_screen(PREP_TEXTS, time_out=25, area=(0.0, 0.6, 0.85, 0.90)):
+        if not self.wait_screen(PREP_TEXTS, time_out=self.LOAD_WAIT, area=self.PREP_AREA):
             self.dump_texts('没进战斗准备页，当前屏幕文本')
             raise CannotFindException('没有进入战斗准备页')
         # 组合判据（快捷战斗 + 可上阵人数/波次）只记录不阻断：页面变体会让判定失败，
@@ -373,7 +593,7 @@ class ArenaTask(EtheriaOneTimeTask, BaseEtheriaTask, PageLayer):
             return
 
         self.log_info('快捷战斗是关，点开')
-        self.click_rel(SWITCH_ON_X, SWITCH_Y[0], after_sleep=1.0, name='快捷战斗 开')
+        self.click_rel(SWITCH_ON_X, SWITCH_Y[0], after_sleep=0.4, name='快捷战斗 开')
         state = self.read_switch_state()
         if state == 'on':
             self.log_info('快捷战斗已打开')
@@ -431,20 +651,26 @@ class ArenaTask(EtheriaOneTimeTask, BaseEtheriaTask, PageLayer):
             label = '战斗' if attempt == 1 else f'战斗(重试{attempt - 1})'
             box = self.find_text(exact('战斗'), area=BATTLE_AREA)
             if box:
-                self.click(box, after_sleep=1.5, name=label)
+                self.click(box, after_sleep=0.4, name=label)
             else:
-                self.click_rel(*BATTLE_BTN, after_sleep=1.5, name=f'{label}(兜底)')
+                self.click_rel(*BATTLE_BTN, after_sleep=0.4, name=f'{label}(兜底)')
 
             deadline = time.time() + BATTLE_CONFIRM_WAIT
-            while time.time() < deadline:
+            def settled():
                 names = self.screen_texts()
                 if any(t in n for t in RESULT_TEXTS for n in names):
-                    return  # 已经打到结算了（战斗很短）
+                    return 'result'
                 if not any(t in n for t in PREP_TEXTS for n in names):
-                    self.log_info(f'点「{label}」后已进入战斗')
-                    return
-                self.sleep(0.5)
-            self.log_warning(f'点「{label}」后 {BATTLE_CONFIRM_WAIT:g} 秒没进战斗，重点一次')
+                    return 'battle'
+                return None
+
+            outcome = self.wait_value(settled, time_out=BATTLE_CONFIRM_WAIT, poll=0.5,
+                                      label=f'点「{label}」后进战斗')
+            if outcome == 'result':
+                return      # 已经打到结算了，战斗很短
+            if outcome == 'battle':
+                self.log_info(f'点「{label}」后已进入战斗')
+                return
 
         self.dump_texts('进战斗失败，当前屏幕文本')
         raise CannotFindException('点「战斗」后没有进入战斗')
@@ -466,7 +692,7 @@ class ArenaTask(EtheriaOneTimeTask, BaseEtheriaTask, PageLayer):
 
         self.sleep(0.7)
         self.dismiss_result()
-        if not self.require_page(PAGE_OPPONENT_LIST, time_out=15):
+        if not self.require_page(PAGE_OPPONENT_LIST, time_out=self.LOAD_WAIT):
             self.dump_texts('结算后没回选对手页，当前屏幕文本')
             raise CannotFindException('结算后没有回到选择挑战对手页')
         return win
@@ -484,7 +710,7 @@ class ArenaTask(EtheriaOneTimeTask, BaseEtheriaTask, PageLayer):
                 # 既不是结算页也不是段位提升页：界面已经切走，交给 require_page 判断
                 self.log_info(f'结算页已离开（当前「{self.page_name()}」），不再点空白')
                 return True
-            self.click_rel(*RESULT_BLANK, after_sleep=1.0, name=f'结算点空白{index}')
+            self.click_rel(*RESULT_BLANK, after_sleep=0.4, name=f'结算点空白{index}')
             self.sleep(0.6)
             self.dismiss_upgrade()
         return self.page_is(PAGE_OPPONENT_LIST)
@@ -495,8 +721,8 @@ class ArenaTask(EtheriaOneTimeTask, BaseEtheriaTask, PageLayer):
             if not self.has_any(UPGRADE_TEXTS):
                 return index - 1
             self.log_info(f'出现段位提升页（第 {index} 次），点空白继续')
-            self.click_rel(*RESULT_BLANK, after_sleep=1.0, name=f'段位提升点空白{index}')
-            self.sleep(1.2)
+            self.click_rel(*RESULT_BLANK, after_sleep=0.4, name=f'段位提升点空白{index}')
+            self.sleep(0.5)  # 下一轮 has_any(UPGRADE_TEXTS) 就是判据，0.5 够转场
         if self.has_any(UPGRADE_TEXTS):
             self.dump_texts('段位提升页没关掉，当前屏幕文本')
         return UPGRADE_MAX_DISMISS
@@ -526,10 +752,8 @@ class ArenaTask(EtheriaOneTimeTask, BaseEtheriaTask, PageLayer):
 
     def claim_rewards(self):
         """打满场次后在大厅领奖励；只有蓝点存在时才进面板。"""
-        if self.page_key() == PAGE_OPPONENT_LIST:
-            self.take('返回', src=PAGE_OPPONENT_LIST, after_sleep=1.2)
-        if not self.require_page(PAGE_ARENA_LOBBY, time_out=15):
-            self.log_warning(f'不在竞技场大厅（当前「{self.page_name(self.page_key())}」），跳过领奖')
+        if not self.back_to_lobby():
+            self.log_warning(f'没能回到竞技场大厅（当前「{self.page_name()}」），跳过领奖')
             return 0
         if not self.has_reward_dot():
             self.log_info('奖励图标没有蓝点，跳过领奖')
@@ -548,7 +772,7 @@ class ArenaTask(EtheriaOneTimeTask, BaseEtheriaTask, PageLayer):
 
     def open_reward_panel(self):
         for attempt in range(1, 3):
-            self.click_rel(*REWARD_ENTRY_BTN, after_sleep=1.0,
+            self.click_rel(*REWARD_ENTRY_BTN, after_sleep=0.4,
                            name=f'大厅奖励入口{attempt}')
             if self.wait_until(lambda: self.has_text(REWARD_PANEL_TEXT), time_out=8):
                 return True
@@ -588,7 +812,7 @@ class ArenaTask(EtheriaOneTimeTask, BaseEtheriaTask, PageLayer):
         for index in range(1, 4):
             if not self.has_any(REWARD_OVERLAY_TEXTS):
                 return index - 1
-            self.click_rel(*REWARD_BLANK, after_sleep=1.0, name=f'领奖遮罩点空白{index}')
+            self.click_rel(*REWARD_BLANK, after_sleep=0.4, name=f'领奖遮罩点空白{index}')
             self.sleep(0.4)
         if self.has_any(REWARD_OVERLAY_TEXTS):
             self.dump_texts('领奖遮罩没关掉，当前屏幕文本')
@@ -597,12 +821,12 @@ class ArenaTask(EtheriaOneTimeTask, BaseEtheriaTask, PageLayer):
     def close_reward_panel(self):
         if not self.has_text(REWARD_PANEL_TEXT):
             return True
-        self.click_rel(*REWARD_CLOSE_BTN, after_sleep=1.0, name='关闭奖励面板')
+        self.click_rel(*REWARD_CLOSE_BTN, after_sleep=0.4, name='关闭奖励面板')
         if self.wait_until(lambda: not self.has_text(REWARD_PANEL_TEXT), time_out=6):
             return True
         self.log_warning('点 X 没关掉奖励面板，改用 ESC')
         self.send_key('esc')
-        self.sleep(1.0)
+        self.wait_until(lambda: not self.has_text(REWARD_PANEL_TEXT), time_out=2.0, settle_time=0)
         return not self.has_text(REWARD_PANEL_TEXT)
 
     # ---------------- 刷新 ----------------
@@ -620,8 +844,8 @@ class ArenaTask(EtheriaOneTimeTask, BaseEtheriaTask, PageLayer):
     def refresh_opponent(self):
         box = self.find_text(contains('刷新'), area=REFRESH_AREA)
         if box:
-            self.click(box, after_sleep=2.0, name='刷新对手')
+            self.click(box, after_sleep=0.5, name='刷新对手')
         else:
-            self.click_rel(*REFRESH_BTN, after_sleep=2.0, name='刷新对手(兜底)')
+            self.click_rel(*REFRESH_BTN, after_sleep=0.5, name='刷新对手(兜底)')
         if not self.wait_screen((LIST_HINT,), time_out=15, area=(0.25, 0.0, 0.78, 0.12)):
             self.log_warning('点了刷新但没看到对手列表，继续按原样选对手')
