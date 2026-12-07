@@ -606,21 +606,62 @@ class BaseEtheriaTask(BaseTask):
     # 所以同一帧的 OCR 结果按 0.25 秒窗口复用：一次判据里 page_key + has_any + dump 只算一次。
     OCR_CACHE_TTL = 0.25
 
+    # 同画面复用：判页/判据一步里常在**同一张静止画面**上问三四次（准备页、结算页、
+    # 竞技场大厅、选对手页）。只按 0.25 s 时间窗复用不够——实测结算收尾 4.2 s 里有
+    # 三次独立全屏 OCR（0.58 s 一张，1.7 s 白花）。这里再按「画面指纹」兜一层：
+    # 帧没变就继续用上次的识别结果，窗口放到 1.5 s；画面一变（战斗动画、数字进位、
+    # 转场）指纹立刻超阈值，照旧重读。
+    OCR_REUSE_TTL = 1.5
+    OCR_REUSE_DIFF = 6.0
+    OCR_REUSE_STEP = 24
+
     def invalidate_ocr(self):
         """画面刚变过（点完/换页）就主动丢缓存，下一句判据重新读屏。"""
         self._ocr_cache = None
 
+    def _frame_key(self):
+        """当前帧的降采样灰度指纹（1487×836 上约 62×35）；取不到返回 None。"""
+        frame = getattr(self, 'frame', None)
+        if frame is None or getattr(frame, 'size', 0) == 0:
+            return None
+        try:
+            gray = frame[::self.OCR_REUSE_STEP, ::self.OCR_REUSE_STEP]
+            if gray.ndim == 3:
+                gray = gray[:, :, :3].mean(axis=2)
+            return gray.astype(np.float32)
+        except Exception as e:
+            self.log_debug(f'画面指纹取不到：{e}')
+            return None
+
+    def _screen_still(self, key, old):
+        """两份指纹是不是同一画面；取不到指纹一律按「变了」处理（宁可多花一次读屏）。"""
+        if key is None or old is None:
+            return False
+        try:
+            return (key.shape == old.shape
+                    and float(np.max(np.abs(key - old))) <= self.OCR_REUSE_DIFF)
+        except Exception:
+            return False
+
     def _screen_boxes(self):
-        """当前屏的 OCR 框（短时复用）；拿不到返回空列表。
+        """当前屏的 OCR 框（0.25 s 时间窗 + 1.5 s 同画面复用）；拿不到返回空列表。
 
         时间戳取 OCR **返回之后**：OCR 本身约 0.6 秒，若在开跑前记时间，
         缓存刚写进去就已经过期，同一帧的第二句判据又会重读一次。
+        复用**不续期**：窗口仍从那次真读算起，静止画面最多撑 1.5 s 就必须重读一次，
+        免得「只差几个像素」的改动（倒计时进位）被永久当成旧内容。
         """
         cached = getattr(self, '_ocr_cache', None)
-        if cached is not None and time.monotonic() - cached[0] <= self.OCR_CACHE_TTL:
-            return cached[1]
+        now = time.monotonic()
+        if cached is not None:
+            age = now - cached[0]
+            if age <= self.OCR_CACHE_TTL:
+                return cached[1]
+            old_key = cached[2] if len(cached) > 2 else None
+            if age <= self.OCR_REUSE_TTL and self._screen_still(self._frame_key(), old_key):
+                return cached[1]
         boxes = self.ocr() or []
-        self._ocr_cache = (time.monotonic(), boxes)
+        self._ocr_cache = (time.monotonic(), boxes, self._frame_key())
         return boxes
 
     def names_in(self, area=None, boxes=None):

@@ -241,7 +241,11 @@ class PageLayer:
         测试/回放里没有框坐标时用它；真机一律走 boxes 路径。
         """
         if boxes is None and texts is None:
-            boxes = self.ocr() or []
+            # 共用宿主（BaseEtheriaTask）的读屏缓存：page_key / page_is / page_name /
+            # require_page 一步里会被问三四次，每次都自己 ocr() 就是三四张全屏图
+            # （实测 1412x794 一张 0.58 s；结算收尾因此多花 1.7 s）。
+            read_boxes = getattr(self, '_screen_boxes', None)
+            boxes = (read_boxes() if callable(read_boxes) else self.ocr()) or []
         if boxes:
             # 聊天栏里的字不参与判页（正反都不用）：那里是玩家自由发言，出现在哪一页都正常。
             page_width = float(getattr(self, 'width', 0) or 0) or 1.0

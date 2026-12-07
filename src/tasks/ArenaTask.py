@@ -130,11 +130,12 @@ REWARD_OVERLAY_TEXTS = ('获得物品', '点击空白')     # 领奖后的全屏
 REWARD_BLANK = (0.246, 0.262)
 REWARD_CLOSE_BTN = (0.841, 0.187)
 
-# 右上角「挑战次数」：大厅与选对手页都在同一位置，纯数字、没有文字标签。
+# 右上角「挑战次数」：纯数字、没有文字标签。
 # 实测两帧都把 0 读成「十」（score 0.55 / 0.58），所以 0 要按字形归一化。
-# 整条顶部横带：大厅的次数在右侧靠中间（实测 rel x≈0.744），选对手页的在最右（rel x≈0.952），
-# 窄带只框最右会在大厅读到键位提示「Tab」而读不到数字（2026-12-06 21:51 日志实证）。
-FIGHT_COUNT_AREA = (0.000, 0.005, 1.000, 0.100)
+# 只读顶部横带的**右半**（62%–100%）：大厅的次数在 rel x≈0.744，选对手页的在 0.952，
+# 右半一框全收；整条横带会把右上角徽章也框进来，选对手页更是混进钻石总数 13174
+# （2026-12-07 16:17 日志：读不出数字：['13174','国',…]）。区域小了 OCR 也从 0.17 s 降到 0.06 s。
+FIGHT_COUNT_AREA = (0.620, 0.004, 1.000, 0.100)
 FIGHT_COUNT_ZERO_TEXT = ('十', 'O', 'o')
 
 # 选对手页左上角的返回是纯图标（无文字），take('返回') 根本找不到出口，必须按坐标点。
@@ -225,7 +226,7 @@ class ArenaTask(EtheriaOneTimeTask, BaseEtheriaTask, PageLayer):
         refresh_left = REFRESH_LIMIT
         played = 0
         while played < rounds and not self.exit_is_set():
-            left = self.read_fight_count()
+            left = self.read_fight_count(refresh=True)   # 每场开头真读一次，其余调用共用
             if left == 0:
                 self.log_info('右上角战斗次数已经为 0，停止挑战（接下来只领奖励）')
                 break
@@ -411,29 +412,46 @@ class ArenaTask(EtheriaOneTimeTask, BaseEtheriaTask, PageLayer):
         self.log_warning(f'始终测不到第 {index} 张对手卡标签，退回固定坐标')
         return OPPONENT_X[index - 1]
 
-    def read_fight_count(self):
+    def read_fight_count(self, refresh=False):
         """右上角剩余挑战次数；读不到返回 None（不阻断流程）。
 
         顶部横带上还有钻石总数（21075 这类 5 位数）与键位提示（Tab），
         「0」又常被 OCR 读成「十」，所以按 x 从右往左取第一个 1–2 位数字，再退「十」。
+
+        2026-12-07 两处收敛：
+        1) 读区收成横带右半（见 FIGHT_COUNT_AREA 注释）：0.17 s → 0.06 s，且不再混进徽章与钻石数。
+        2) 本场读数共享：次数只减不增，一场里 do_run / pick_opponent / click_popup_challenge
+           各读一次是白读；refresh=True 只在每场开头用。读不出时**沿用本场已知值**，
+           不再返回 None —— 返回 None 等于把「次数为 0 就别点了」的保护整段关掉（S49）。
         """
+        if not refresh and getattr(self, '_fight_count', None) is not None:
+            return self._fight_count
         boxes = list(self.ocr(box=self.box_of_screen(*FIGHT_COUNT_AREA)) or [])
         boxes.sort(key=lambda b: -(b.x + b.width / 2.0))
+        value = None
         for box in boxes:
             token = (box.name or '').strip()
             # OCR 会把数字和紧挨着的键位小图标连成一个 token（实测 '0--'、'0 --'、'0-'），
-            # 也会把钻石总数读成 '21785'，所以只取 token 里的数字串，且限 1–2 位、token 本身别太长。
+            # 也会把钻石总数读成 '21785'，所以只取 token 里的数字串，且限 1–2 位。
             lead = re.match(r'^[^0-9]*(\d+)', token)
             if lead and len(lead.group(1)) <= 2:
-                return int(lead.group(1))
-        for box in boxes:
-            token = (box.name or '').strip()
-            if token in FIGHT_COUNT_ZERO_TEXT:
-                return 0
-        texts = [(b.name or '').strip() for b in boxes]
-        if texts:
+                value = int(lead.group(1))
+                break
+        if value is None:
+            for box in boxes:
+                if (box.name or '').strip() in FIGHT_COUNT_ZERO_TEXT:
+                    value = 0
+                    break
+        if value is None:
+            texts = [(b.name or '').strip() for b in boxes]
+            known = getattr(self, '_fight_count', None)
+            if known is not None:
+                self.log_info(f'右上角次数读不出（{texts}），沿用本场已知值 {known}')
+                return known
             self.log_info(f'右上角战斗次数读不出数字：{texts}')
-        return None
+            return None
+        self._fight_count = value
+        return value
 
     def back_to_lobby(self):
         """从选对手页回竞技场大厅；左上返回是纯图标，take('返回') 拿不到出口。"""
@@ -742,7 +760,7 @@ class ArenaTask(EtheriaOneTimeTask, BaseEtheriaTask, PageLayer):
             if any(t in n for t in ('战斗胜利', '获得奖励') for n in names):
                 win = True
                 break
-            self.sleep(1.0)
+            self.sleep(0.4)   # 结算页轮询：读屏 0.58 s + 0.4 s ≈ 1 s 一轮，反应比原来快一倍
         else:
             raise CannotFindException(f'等待结算超时（{timeout:.0f}s）')
 
@@ -758,18 +776,26 @@ class ArenaTask(EtheriaOneTimeTask, BaseEtheriaTask, PageLayer):
 
         实测 2026-12-06 02:26：段位提升页关掉后落回的是**结算页**（「战斗胜利/获得奖励」
         还在），不是选对手页；原先「点一次空白 + 直接 require_page」就空等 25 秒超时。
+
+        2026-12-07 提速：一轮只读一次屏。`page_key()` 已经能分出「结算页 / 选对手页 / 其他」，
+        段位提升用**同一帧**的文本判（`screen_texts()` 走同一份读屏缓存），
+        原来三条独立判据各读一张全屏图（0.58 s × 3），实测收尾因此 4.2 s。
         """
         for index in range(1, RESULT_DISMISS_MAX + 1):
-            if self.page_is(PAGE_OPPONENT_LIST):
+            key = self.page_key()
+            if key == PAGE_OPPONENT_LIST:
                 return True
-            if not (self.page_is(PAGE_RESULT) or self.has_any(UPGRADE_TEXTS)):
+            names = self.screen_texts()          # 同一帧，不再读屏
+            if not (key == PAGE_RESULT or any(t in n for t in UPGRADE_TEXTS for n in names)):
                 # 既不是结算页也不是段位提升页：界面已经切走，交给 require_page 判断
-                self.log_info(f'结算页已离开（当前「{self.page_name()}」），不再点空白')
+                self.log_info(f'结算页已离开（当前「{self.page_name(key)}」），不再点空白')
                 return True
-            self.click_rel(*RESULT_BLANK, after_sleep=0.4, name=f'结算点空白{index}')
-            self.sleep(0.6)
+            if key != PAGE_RESULT:
+                self.log_info(f'出现段位提升页（第 {index} 次），点空白继续')
+            self.click_rel(*RESULT_BLANK, after_sleep=0.3, name=f'结算点空白{index}')
+            self.sleep(0.35)
             self.dismiss_upgrade()
-        return self.page_is(PAGE_OPPONENT_LIST)
+        return self.page_key() == PAGE_OPPONENT_LIST
 
     def dismiss_upgrade(self):
         """段位提升页（UPGRADE / 段位提升）：没有按钮，点空白继续，可能连弹。"""
